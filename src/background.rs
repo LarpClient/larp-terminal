@@ -11,7 +11,7 @@ pub fn name(b: Background) -> &'static str {
         Background::Sunset => "Zachód słońca",
         Background::Ocean => "Ocean",
         Background::Forest => "Las",
-        Background::Plain => "Grafit",
+        Background::Plain => "Czarny",
         Background::Image => "Twoje zdjęcie",
     }
 }
@@ -90,7 +90,7 @@ pub fn paint(painter: &Painter, rect: Rect, settings: &Settings, kind: Backgroun
     let round = |x: f32| Vec2::splat(x * size.x.max(size.y));
     match kind {
         Background::Plain => {
-            painter.rect_filled(rect, 0.0, Color32::from_rgb(30, 31, 35));
+            painter.rect_filled(rect, 0.0, crate::theme::PANEL);
         }
         Background::Stars => stars::paint(painter, rect, time, settings.star_density, settings.speed),
         Background::Aurora => {

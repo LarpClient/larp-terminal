@@ -6,11 +6,11 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, RichText, Sense, Stroke, Vec2,
 };
 
-pub const BG: Color32 = Color32::from_rgb(19, 19, 20);
-pub const PANEL: Color32 = Color32::from_rgb(25, 25, 27);
-pub const SURFACE: Color32 = Color32::from_rgb(34, 34, 37);
-pub const HOVER: Color32 = Color32::from_rgb(44, 44, 48);
-pub const BORDER: Color32 = Color32::from_rgb(48, 48, 53);
+pub const BG: Color32 = Color32::from_rgb(5, 5, 7);
+pub const PANEL: Color32 = Color32::from_rgb(18, 18, 21);
+pub const SURFACE: Color32 = Color32::from_rgb(27, 27, 31);
+pub const HOVER: Color32 = Color32::from_rgb(40, 40, 45);
+pub const BORDER: Color32 = Color32::from_rgb(34, 34, 39);
 pub const TEXT: Color32 = Color32::from_rgb(228, 228, 231);
 pub const MUTED: Color32 = Color32::from_rgb(178, 180, 192);
 pub const CHANGED: Color32 = Color32::from_rgb(232, 180, 90);
@@ -46,7 +46,7 @@ pub fn on_accent() -> Color32 {
 }
 
 /// Tło "Grafit": jednolite, panele bez przezroczystości.
-fn solid() -> bool {
+pub fn solid() -> bool {
     BACKGROUND.load(Ordering::Relaxed) == Background::Plain as u8
 }
 
@@ -61,7 +61,7 @@ fn see_through(r: u8, g: u8, b: u8, a: u8) -> Color32 {
 
 pub fn top_fill() -> Color32 {
     if solid() {
-        BG
+        PANEL
     } else {
         see_through(8, 8, 18, 70)
     }

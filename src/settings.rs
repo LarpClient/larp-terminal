@@ -54,6 +54,9 @@ pub struct Settings {
     pub zoom: f32,
     /// Asystent wybrany ostatnio na ekranie nowej rozmowy.
     pub last_agent: String,
+    /// Numer wyglądu; starsze ustawienia dostają raz nowy, czarny.
+    #[serde(default)]
+    pub look: u8,
     /// Folder projektu -> [polecenie budowania, polecenie uruchamiania].
     pub commands: std::collections::BTreeMap<String, [String; 2]>,
 }
@@ -61,9 +64,9 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            background: Background::Stars,
+            background: Background::Plain,
             animation: Animation::Shine,
-            accent: 0,
+            accent: 1,
             image: None,
             dim: 0.45,
             top_only: false,
@@ -74,6 +77,7 @@ impl Default for Settings {
             show_media: true,
             zoom: 1.0,
             last_agent: String::new(),
+            look: 1,
             commands: Default::default(),
         }
     }
@@ -90,10 +94,16 @@ pub fn file(ext: &str) -> PathBuf {
 
 impl Settings {
     pub fn load() -> Self {
-        std::fs::read_to_string(file("settings"))
+        let mut settings: Self = std::fs::read_to_string(file("settings"))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if settings.look == 0 {
+            settings.look = 1;
+            settings.background = Background::Plain;
+            settings.accent = 1;
+        }
+        settings
     }
 
     pub fn save(&self) {

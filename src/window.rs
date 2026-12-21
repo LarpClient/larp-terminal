@@ -83,21 +83,3 @@ pub fn resize_edges(ctx: &egui::Context) {
         ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
     }
 }
-
-/// Koło zębate narysowane własnoręcznie.
-pub fn gear_button(ui: &mut egui::Ui) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-    let hover = ui.ctx().animate_bool_with_time(response.id, response.hovered(), 0.35);
-    let painter = ui.painter();
-    if hover > 0.0 {
-        painter.rect_filled(rect, 9.0, theme::hover_fill().gamma_multiply(hover));
-    }
-    let c = rect.center();
-    for i in 0..8 {
-        let a = i as f32 * std::f32::consts::TAU / 8.0 + hover * std::f32::consts::FRAC_PI_2;
-        let dir = Vec2::new(a.cos(), a.sin());
-        painter.line_segment([c + dir * 5.5, c + dir * 9.0], Stroke::new(3.0, theme::TEXT));
-    }
-    painter.circle_stroke(c, 5.5, Stroke::new(2.4, theme::TEXT));
-    response.on_hover_text("Ustawienia")
-}

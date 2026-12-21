@@ -54,7 +54,7 @@ pub fn styled(ui: &mut egui::Ui, text: WidgetText, look: Look, animation: Animat
         Look::Primary => theme::on_accent(),
         Look::Normal => theme::TEXT,
     };
-    let radius = theme::radius();
+    let radius = if look == Look::Primary { rect.height() / 2.0 } else { theme::radius() };
 
     let mut body = rect;
     match animation {

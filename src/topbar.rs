@@ -4,22 +4,29 @@
 use crate::search::Mode;
 use crate::{name_of, theme, window, App};
 use eframe::egui::{
-    self, Align, Color32, FontId, Layout, Pos2, Rect, Response, RichText, Sense, Shape, Stroke,
+    self, Align, Color32, Layout, Pos2, Rect, Response, RichText, Sense, Shape, Stroke,
     StrokeKind, Vec2,
 };
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy)]
-enum Icon {
+pub enum Icon {
     Plus,
     Hammer,
     Play,
     Grid,
     Chart,
     Panel,
+    Sidebar,
+    Search,
+    Gear,
+    Folder,
+    Monitor,
+    Spark,
+    Logo,
 }
 
-fn draw(painter: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
+pub fn draw(painter: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
     let p = |x: f32, y: f32| c + Vec2::new(x, y);
     let line = Stroke::new(1.6, color);
     let segment = |a: Pos2, b: Pos2| {
@@ -56,6 +63,49 @@ fn draw(painter: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
                 painter.line_segment([p(x, 7.0), p(x, 7.0 - h)], Stroke::new(2.8, color));
             }
         }
+        Icon::Sidebar => {
+            painter.rect_stroke(Rect::from_min_max(p(-8.0, -6.5), p(8.0, 6.5)), 2.5, line, StrokeKind::Middle);
+            painter.rect_filled(Rect::from_min_max(p(-6.5, -5.0), p(-2.5, 5.0)), 1.0, color);
+        }
+        Icon::Search => {
+            painter.circle_stroke(p(-1.5, -1.5), 5.0, line);
+            segment(p(2.3, 2.3), p(7.0, 7.0));
+        }
+        Icon::Gear => {
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0;
+                let dir = Vec2::new(a.cos(), a.sin());
+                painter.line_segment([c + dir * 4.5, c + dir * 7.5], Stroke::new(2.4, color));
+            }
+            painter.circle_stroke(c, 4.5, Stroke::new(1.8, color));
+        }
+        Icon::Folder => {
+            painter.add(Shape::closed_line(
+                vec![p(-8.0, -5.5), p(-2.5, -5.5), p(-0.5, -3.0), p(8.0, -3.0), p(8.0, 6.0), p(-8.0, 6.0)],
+                line,
+            ));
+        }
+        Icon::Monitor => {
+            painter.rect_stroke(Rect::from_min_max(p(-8.0, -6.0), p(8.0, 4.0)), 2.0, line, StrokeKind::Middle);
+            segment(p(-4.0, 7.0), p(4.0, 7.0));
+        }
+        Icon::Spark => {
+            let q = |x: f32, y: f32| p(x * 7.5, y * 7.5);
+            for (tip, a, b) in [
+                (q(0.0, -1.0), q(-0.22, -0.22), q(0.22, -0.22)),
+                (q(1.0, 0.0), q(0.22, -0.22), q(0.22, 0.22)),
+                (q(0.0, 1.0), q(0.22, 0.22), q(-0.22, 0.22)),
+                (q(-1.0, 0.0), q(-0.22, 0.22), q(-0.22, -0.22)),
+            ] {
+                painter.add(Shape::convex_polygon(vec![tip, b, a], color, Stroke::NONE));
+            }
+            painter.rect_filled(Rect::from_center_size(c, Vec2::splat(3.5)), 0.0, color);
+        }
+        Icon::Logo => {
+            segment(p(-7.0, -6.0), p(-1.0, 0.0));
+            segment(p(-1.0, 0.0), p(-7.0, 6.0));
+            segment(p(1.0, 6.0), p(8.0, 6.0));
+        }
         Icon::Panel => {
             painter.rect_stroke(Rect::from_min_max(p(-8.0, -6.5), p(8.0, 6.5)), 2.5, line, StrokeKind::Middle);
             segment(p(2.0, -6.0), p(2.0, 6.0));
@@ -79,51 +129,10 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, active: bool, color: Color32, tip:
     response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
 }
 
-/// Pole, które wygląda jak wyszukiwarka i otwiera szukanie.
-fn search_pill(ui: &mut egui::Ui, width: f32) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
-    let hover = ui.ctx().animate_bool_with_time(response.id, response.hovered(), 0.18);
-    let painter = ui.painter();
-    painter.rect_filled(rect, 15.0, Color32::from_white_alpha(10 + (14.0 * hover) as u8));
-    let edge = theme::edge().lerp_to_gamma(theme::accent(), hover);
-    painter.rect_stroke(rect, 15.0, Stroke::new(1.0, edge), StrokeKind::Inside);
-    let lens = rect.left_center() + Vec2::new(18.0, -1.0);
-    let line = Stroke::new(1.5, theme::MUTED);
-    painter.circle_stroke(lens, 5.0, line);
-    painter.line_segment([lens + Vec2::splat(3.6), lens + Vec2::splat(7.5)], line);
-    painter.text(
-        rect.left_center() + Vec2::new(34.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        "Szukaj pliku",
-        FontId::proportional(13.0),
-        theme::MUTED,
-    );
-    painter.text(
-        rect.right_center() - Vec2::new(12.0, 0.0),
-        egui::Align2::RIGHT_CENTER,
-        "Ctrl+K",
-        FontId::proportional(11.0),
-        theme::MUTED,
-    );
-    response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Ctrl+F szuka tekstu w plikach")
-}
-
-/// Znak programu: czarne okienko ze znakiem zachęty, jak ikona aplikacji.
+/// Znak programu: sam znak zachęty, cienką kreską.
 fn logo(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 7.0, Color32::WHITE);
-    let window = rect.shrink2(Vec2::new(3.0, 4.5));
-    painter.rect_filled(window, 3.0, Color32::BLACK);
-    let title = Rect::from_min_max(window.min + Vec2::new(1.0, 1.0), Pos2::new(window.right() - 1.0, window.top() + 4.5));
-    painter.rect_filled(title, 1.5, Color32::WHITE);
-    let c = window.center() + Vec2::new(0.0, 1.8);
-    let ink = Stroke::new(1.8, Color32::WHITE);
-    painter.add(Shape::line(
-        vec![c + Vec2::new(-6.0, -3.5), c + Vec2::new(-2.5, 0.0), c + Vec2::new(-6.0, 3.5)],
-        ink,
-    ));
-    painter.line_segment([c + Vec2::new(0.5, 3.5), c + Vec2::new(6.0, 3.5)], ink);
+    draw(ui.painter(), Icon::Logo, rect.center(), theme::TEXT);
 }
 
 impl App {
@@ -135,31 +144,36 @@ impl App {
             ui.spacing_mut().item_spacing.x = 2.0;
             window::buttons(ui);
             ui.add_space(8.0);
-            if window::gear_button(ui).clicked() {
-                self.show_settings = !self.show_settings;
-            }
-            if icon_button(ui, Icon::Chart, self.show_usage, theme::TEXT, "Zużycie tokenów i limity").clicked() {
-                self.show_usage = !self.show_usage;
-            }
-            if icon_button(ui, Icon::Panel, self.show_side, theme::TEXT, "Pliki projektu").clicked() {
+            if icon_button(ui, Icon::Panel, self.show_side, theme::MUTED, "Pliki projektu").clicked() {
                 self.show_side = !self.show_side;
             }
-            ui.add_space(10.0);
-            if width > 900.0 && search_pill(ui, (width * 0.18).clamp(170.0, 300.0)).clicked() {
-                self.open_search(Mode::Files);
+            if icon_button(ui, Icon::Chart, self.show_usage, theme::MUTED, "Zużycie tokenów i limity").clicked() {
+                self.show_usage = !self.show_usage;
             }
-            ui.add_space(10.0);
-            if icon_button(ui, Icon::Play, false, theme::ADDED, "Uruchom projekt").clicked() {
-                self.start_build(ui.ctx(), true);
+            // ustawienia są w pasku bocznym; tu tylko, gdy go schowano
+            if !self.show_nav && icon_button(ui, Icon::Gear, self.show_settings, theme::MUTED, "Ustawienia").clicked() {
+                self.show_settings = !self.show_settings;
             }
-            if icon_button(ui, Icon::Hammer, false, theme::CHANGED, "Zbuduj projekt").clicked() {
+            ui.add_space(8.0);
+            if ui.add(egui::Button::new(RichText::new("Zbuduj").size(13.5)).frame(false)).clicked() {
                 self.start_build(ui.ctx(), false);
             }
-            // reszta miejsca: znak i karty projektów
+            ui.add_space(10.0);
+            if theme::primary(ui, "Uruchom  →").on_hover_text("Uruchamia ten projekt").clicked() {
+                self.start_build(ui.ctx(), true);
+            }
+            // reszta miejsca: znak, ikony i karty projektów
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 logo(ui);
-                ui.add_space(10.0);
+                ui.add_space(8.0);
+                if icon_button(ui, Icon::Sidebar, false, theme::MUTED, "Pasek boczny").clicked() {
+                    self.show_nav = !self.show_nav;
+                }
+                if icon_button(ui, Icon::Search, false, theme::MUTED, "Znajdź plik (Ctrl+K)").clicked() {
+                    self.open_search(Mode::Files);
+                }
+                ui.add_space(12.0);
                 let room = (ui.available_width() - 90.0).max(80.0);
                 egui::ScrollArea::horizontal()
                     .id_salt("tabs")
@@ -169,9 +183,6 @@ impl App {
                         ui.horizontal(|ui| self.project_tabs(ui));
                     });
                 self.project_menu(ui);
-                if icon_button(ui, Icon::Grid, self.overview, theme::TEXT, "Wszystkie projekty naraz").clicked() {
-                    self.overview = !self.overview;
-                }
             });
         });
     }

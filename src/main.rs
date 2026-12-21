@@ -857,8 +857,12 @@ impl eframe::App for App {
                 .outer_margin(4.0)
                 .inner_margin(12.0)
         };
-        let side = pane(theme::panel_fill());
+        let mut side = pane(theme::panel_fill());
         let main = pane(theme::main_fill());
+        // w czarnym motywie pasek boczny zlewa się z ramą okna, a kartą jest tylko środek
+        if theme::solid() {
+            side = side.stroke(egui::Stroke::NONE);
+        }
         // tło pod panelami
         let kind = self.settings.background;
         let time = ctx.input(|i| i.time);
