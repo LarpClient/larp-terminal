@@ -1,0 +1,226 @@
+//! Górny pasek w jednym rzędzie: karty projektów po lewej, narzędzia po prawej.
+//! Wszystkie ikonki rysujemy sami.
+
+use crate::search::Mode;
+use crate::{name_of, theme, window, App};
+use eframe::egui::{
+    self, Align, Color32, FontId, Layout, Pos2, Rect, Response, RichText, Sense, Shape, Stroke,
+    StrokeKind, Vec2,
+};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Plus,
+    Hammer,
+    Play,
+    Grid,
+    Chart,
+    Panel,
+}
+
+fn draw(painter: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
+    let p = |x: f32, y: f32| c + Vec2::new(x, y);
+    let line = Stroke::new(1.6, color);
+    let segment = |a: Pos2, b: Pos2| {
+        painter.line_segment([a, b], line);
+    };
+    match icon {
+        Icon::Plus => {
+            segment(p(-6.0, 0.0), p(6.0, 0.0));
+            segment(p(0.0, -6.0), p(0.0, 6.0));
+        }
+        Icon::Hammer => {
+            // trzonek i obuch pod kątem
+            painter.line_segment([p(-6.0, 7.0), p(1.0, 0.0)], Stroke::new(2.4, color));
+            painter.add(Shape::convex_polygon(
+                vec![p(-2.0, -4.0), p(2.0, -8.0), p(8.0, -2.0), p(4.0, 2.0)],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Play => {
+            painter.add(Shape::convex_polygon(
+                vec![p(-4.0, -7.0), p(7.0, 0.0), p(-4.0, 7.0)],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Grid => {
+            for (x, y) in [(-7.0, -7.0), (1.0, -7.0), (-7.0, 1.0), (1.0, 1.0)] {
+                painter.rect_stroke(Rect::from_min_size(p(x, y), Vec2::splat(6.0)), 1.5, line, StrokeKind::Inside);
+            }
+        }
+        Icon::Chart => {
+            for (x, h) in [(-5.0, 6.0), (0.0, 12.0), (5.0, 9.0)] {
+                painter.line_segment([p(x, 7.0), p(x, 7.0 - h)], Stroke::new(2.8, color));
+            }
+        }
+        Icon::Panel => {
+            painter.rect_stroke(Rect::from_min_max(p(-8.0, -6.5), p(8.0, 6.5)), 2.5, line, StrokeKind::Middle);
+            segment(p(2.0, -6.0), p(2.0, 6.0));
+        }
+    }
+}
+
+/// Płaski przycisk z ikonką; tło pojawia się płynnie pod myszką.
+fn icon_button(ui: &mut egui::Ui, icon: Icon, active: bool, color: Color32, tip: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    let hover = ui.ctx().animate_bool_with_time(response.id, response.hovered(), 0.18);
+    let painter = ui.painter();
+    if active {
+        painter.rect_filled(rect, 9.0, theme::accent().gamma_multiply(0.35));
+    }
+    if hover > 0.0 {
+        painter.rect_filled(rect.shrink(3.0 * (1.0 - hover)), 9.0, Color32::from_white_alpha((28.0 * hover) as u8));
+    }
+    let press = if response.is_pointer_button_down_on() { 1.0 } else { 0.0 };
+    draw(painter, icon, rect.center() + Vec2::new(0.0, press), color);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
+}
+
+/// Pole, które wygląda jak wyszukiwarka i otwiera szukanie.
+fn search_pill(ui: &mut egui::Ui, width: f32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    let hover = ui.ctx().animate_bool_with_time(response.id, response.hovered(), 0.18);
+    let painter = ui.painter();
+    painter.rect_filled(rect, 15.0, Color32::from_white_alpha(10 + (14.0 * hover) as u8));
+    let edge = theme::edge().lerp_to_gamma(theme::accent(), hover);
+    painter.rect_stroke(rect, 15.0, Stroke::new(1.0, edge), StrokeKind::Inside);
+    let lens = rect.left_center() + Vec2::new(18.0, -1.0);
+    let line = Stroke::new(1.5, theme::MUTED);
+    painter.circle_stroke(lens, 5.0, line);
+    painter.line_segment([lens + Vec2::splat(3.6), lens + Vec2::splat(7.5)], line);
+    painter.text(
+        rect.left_center() + Vec2::new(34.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        "Szukaj pliku",
+        FontId::proportional(13.0),
+        theme::MUTED,
+    );
+    painter.text(
+        rect.right_center() - Vec2::new(12.0, 0.0),
+        egui::Align2::RIGHT_CENTER,
+        "Ctrl+K",
+        FontId::proportional(11.0),
+        theme::MUTED,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Ctrl+F szuka tekstu w plikach")
+}
+
+/// Znak programu: czarne okienko ze znakiem zachęty, jak ikona aplikacji.
+fn logo(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 7.0, Color32::WHITE);
+    let window = rect.shrink2(Vec2::new(3.0, 4.5));
+    painter.rect_filled(window, 3.0, Color32::BLACK);
+    let title = Rect::from_min_max(window.min + Vec2::new(1.0, 1.0), Pos2::new(window.right() - 1.0, window.top() + 4.5));
+    painter.rect_filled(title, 1.5, Color32::WHITE);
+    let c = window.center() + Vec2::new(0.0, 1.8);
+    let ink = Stroke::new(1.8, Color32::WHITE);
+    painter.add(Shape::line(
+        vec![c + Vec2::new(-6.0, -3.5), c + Vec2::new(-2.5, 0.0), c + Vec2::new(-6.0, 3.5)],
+        ink,
+    ));
+    painter.line_segment([c + Vec2::new(0.5, 3.5), c + Vec2::new(6.0, 3.5)], ink);
+}
+
+impl App {
+    pub fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let bar = ui.max_rect().expand2(Vec2::new(14.0, 8.0));
+        window::drag_area(ui, bar);
+        let width = ui.available_width();
+        ui.allocate_ui_with_layout(Vec2::new(width, 32.0), Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            window::buttons(ui);
+            ui.add_space(8.0);
+            if window::gear_button(ui).clicked() {
+                self.show_settings = !self.show_settings;
+            }
+            if icon_button(ui, Icon::Chart, self.show_usage, theme::TEXT, "Zużycie tokenów i limity").clicked() {
+                self.show_usage = !self.show_usage;
+            }
+            if icon_button(ui, Icon::Panel, self.show_side, theme::TEXT, "Pliki projektu").clicked() {
+                self.show_side = !self.show_side;
+            }
+            ui.add_space(10.0);
+            if width > 900.0 && search_pill(ui, (width * 0.18).clamp(170.0, 300.0)).clicked() {
+                self.open_search(Mode::Files);
+            }
+            ui.add_space(10.0);
+            if icon_button(ui, Icon::Play, false, theme::ADDED, "Uruchom projekt").clicked() {
+                self.start_build(ui.ctx(), true);
+            }
+            if icon_button(ui, Icon::Hammer, false, theme::CHANGED, "Zbuduj projekt").clicked() {
+                self.start_build(ui.ctx(), false);
+            }
+            // reszta miejsca: znak i karty projektów
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                logo(ui);
+                ui.add_space(10.0);
+                let room = (ui.available_width() - 90.0).max(80.0);
+                egui::ScrollArea::horizontal()
+                    .id_salt("tabs")
+                    .max_width(room)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| self.project_tabs(ui));
+                    });
+                self.project_menu(ui);
+                if icon_button(ui, Icon::Grid, self.overview, theme::TEXT, "Wszystkie projekty naraz").clicked() {
+                    self.overview = !self.overview;
+                }
+            });
+        });
+    }
+
+    /// Plus obok kart: nowy projekt, otwieranie folderu i ostatnie projekty.
+    fn project_menu(&mut self, ui: &mut egui::Ui) {
+        let mut go = None;
+        let button = icon_button(ui, Icon::Plus, false, theme::TEXT, "Dodaj projekt");
+        egui::Popup::menu(&button).show(|ui| {
+            ui.set_min_width(240.0);
+            if ui.button("Nowy projekt…").clicked() {
+                let parent = self.project.root.parent().unwrap_or(&self.project.root).to_path_buf();
+                self.new_project = Some((String::new(), parent, true));
+                ui.close();
+            }
+            if ui.button("Otwórz folder…").clicked() {
+                ui.close();
+                self.pick_folder(ui.ctx());
+            }
+            ui.separator();
+            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                theme::heading(ui, "OSTATNIE");
+                for p in &self.recent {
+                    if !self.tabs.contains(p) && ui.button(name_of(p)).on_hover_text(p.to_string_lossy()).clicked() {
+                        go = Some(p.clone());
+                        ui.close();
+                    }
+                }
+                theme::heading(ui, "OBOK TEGO PROJEKTU");
+                let parent = self.project.root.parent().map(Path::to_path_buf);
+                let mut near: Vec<PathBuf> = parent
+                    .and_then(|p| std::fs::read_dir(p).ok())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir() && !self.tabs.contains(p))
+                    .collect();
+                near.sort();
+                for p in near.into_iter().take(40) {
+                    if ui.button(RichText::new(name_of(&p))).clicked() {
+                        go = Some(p);
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if let Some(dir) = go {
+            self.open_folder(ui.ctx(), dir);
+        }
+    }
+}

@@ -1,0 +1,10 @@
+/target
+/installer/target
+*.exe
+*.recent
+*.settings
+*.limits
+*.claude.json
+*.glass.log
+*.last
+/dodaj-skrot.ps1

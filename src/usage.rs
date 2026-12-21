@@ -1,0 +1,451 @@
+//! Zużycie tokenów na projekt i limity, z plików, które narzędzia zapisują na dysku.
+//! Czytamy tylko liczby i ścieżki projektów; nic nigdzie nie wysyłamy.
+
+use crate::settings;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, Default)]
+pub struct Tokens {
+    /// Wysłane i nowo zapisane w pamięci podręcznej.
+    pub input: u64,
+    pub output: u64,
+    /// Odczytane z pamięci podręcznej (dużo tańsze).
+    pub cached: u64,
+}
+
+impl Tokens {
+    pub fn main(&self) -> u64 {
+        self.input + self.output
+    }
+
+    fn add(&mut self, other: Tokens) {
+        self.input += other.input;
+        self.output += other.output;
+        self.cached += other.cached;
+    }
+}
+
+#[derive(Clone)]
+pub struct Limit {
+    pub label: String,
+    pub used: f32,
+    /// Czas uniksowy odnowienia.
+    pub resets: u64,
+}
+
+#[derive(Default, Clone)]
+pub struct Report {
+    /// (folder projektu, narzędzie, model) -> tokeny
+    pub tokens: BTreeMap<(PathBuf, &'static str, String), Tokens>,
+    pub limits: HashMap<&'static str, Vec<Limit>>,
+    pub ready: bool,
+}
+
+impl Report {
+    /// Tokeny narzędzia w folderze i jego podfolderach.
+    pub fn for_project(&self, root: &Path, agent: &str) -> Tokens {
+        let root = normal(root);
+        let mut sum = Tokens::default();
+        for ((dir, name, _), t) in &self.tokens {
+            if *name == agent && normal(dir).starts_with(&root) {
+                sum.add(*t);
+            }
+        }
+        sum
+    }
+
+    /// Suma na każdy model ze wszystkich projektów, od największej.
+    pub fn by_model(&self) -> Vec<(&'static str, String, Tokens)> {
+        let mut map: BTreeMap<(&'static str, String), Tokens> = BTreeMap::new();
+        for ((_, agent, model), t) in &self.tokens {
+            map.entry((*agent, model.clone())).or_default().add(*t);
+        }
+        let mut out: Vec<_> = map.into_iter().map(|((a, m), t)| (a, m, t)).collect();
+        out.sort_by_key(|row| std::cmp::Reverse(row.2.main()));
+        out
+    }
+
+    /// Suma na projekt i narzędzie (bez podziału na modele).
+    pub fn by_project(&self) -> Vec<((PathBuf, &'static str), Tokens)> {
+        let mut map: BTreeMap<(PathBuf, &'static str), Tokens> = BTreeMap::new();
+        for ((dir, agent, _), t) in &self.tokens {
+            map.entry((dir.clone(), *agent)).or_default().add(*t);
+        }
+        let mut out: Vec<_> = map.into_iter().collect();
+        out.sort_by_key(|row| std::cmp::Reverse(row.1.main()));
+        out
+    }
+}
+
+fn normal(p: &Path) -> PathBuf {
+    PathBuf::from(p.to_string_lossy().to_lowercase().replace('/', "\\"))
+}
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+pub fn short(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_999 => format!("{:.1} tys.", n as f64 / 1e3),
+        _ => format!("{:.1} mln", n as f64 / 1e6),
+    }
+}
+
+pub struct Usage {
+    pub report: Arc<Mutex<Report>>,
+}
+
+impl Usage {
+    pub fn start(ctx: &eframe::egui::Context) -> Self {
+        let report = Arc::new(Mutex::new(Report::default()));
+        let shared = report.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut scanner = Scanner::default();
+            loop {
+                let next = scanner.scan();
+                *shared.lock().unwrap() = next;
+                ctx.request_repaint();
+                std::thread::sleep(Duration::from_secs(20));
+            }
+        });
+        Self { report }
+    }
+}
+
+type Stamp = (SystemTime, u64);
+
+/// Wynik z jednego pliku, żeby nie czytać w kółko tych samych logów.
+#[derive(Default, Clone)]
+struct FileData {
+    project: PathBuf,
+    /// Claude: odpowiedź -> tokeny (ta sama bywa w kilku liniach i plikach).
+    replies: HashMap<String, (String, Tokens)>,
+    /// Codex: model -> tokeny.
+    models: BTreeMap<String, Tokens>,
+    limits: Option<(SystemTime, Vec<Limit>)>,
+    /// Ile bajtów pliku już przeczytano.
+    offset: u64,
+    /// Codex: bieżący model i ostatnia suma narastająca.
+    model: String,
+    before: Tokens,
+}
+
+#[derive(Default)]
+struct Scanner {
+    cache: HashMap<PathBuf, (Stamp, FileData)>,
+}
+
+fn jsonl_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if depth > 0 {
+                jsonl_files(&p, depth - 1, out);
+            }
+        } else if p.extension().is_some_and(|x| x == "jsonl") {
+            out.push(p);
+        }
+    }
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default()
+}
+
+impl Scanner {
+    fn file(&mut self, path: &Path, parse: fn(&Path, &mut FileData)) -> Option<&FileData> {
+        let meta = path.metadata().ok()?;
+        let stamp = (meta.modified().ok()?, meta.len());
+        if self.cache.get(path).is_none_or(|(s, _)| *s != stamp) {
+            let mut data = self.cache.remove(path).map(|(_, d)| d).unwrap_or_default();
+            // plik krótszy niż poprzednio: ktoś go napisał od nowa
+            if data.offset > meta.len() {
+                data = FileData::default();
+            }
+            parse(path, &mut data);
+            self.cache.insert(path.to_path_buf(), (stamp, data));
+        }
+        self.cache.get(path).map(|(_, d)| d)
+    }
+
+    fn scan(&mut self) -> Report {
+        let mut report = Report { ready: true, ..Default::default() };
+
+        let mut files = Vec::new();
+        jsonl_files(&home().join(".claude/projects"), 3, &mut files);
+        let mut seen = HashSet::new();
+        for path in files {
+            let Some(data) = self.file(&path, parse_claude) else { continue };
+            for (id, (model, t)) in &data.replies {
+                if t.main() > 0 && seen.insert(id.clone()) {
+                    let key = (data.project.clone(), "Claude Code", model.clone());
+                    report.tokens.entry(key).or_default().add(*t);
+                }
+            }
+        }
+
+        let mut files = Vec::new();
+        jsonl_files(&home().join(".codex/sessions"), 4, &mut files);
+        let mut newest: Option<(SystemTime, Vec<Limit>)> = None;
+        for path in files {
+            let Some(data) = self.file(&path, parse_codex) else { continue };
+            for (model, t) in &data.models {
+                let key = (data.project.clone(), "Codex", model.clone());
+                report.tokens.entry(key).or_default().add(*t);
+            }
+            if let Some((at, limits)) = &data.limits
+                && newest.as_ref().is_none_or(|(t, _)| at > t) {
+                    newest = Some((*at, limits.clone()));
+                }
+        }
+        if let Some((_, limits)) = newest {
+            report.limits.insert("Codex", limits);
+        }
+
+        opencode(&mut report);
+
+        if let Some(limits) = claude_limits() {
+            report.limits.insert("Claude Code", limits);
+        }
+        report
+    }
+}
+
+/// Wywołuje `each` dla nowych linii zawierających któryś z fragmentów.
+/// Zwraca miejsce, od którego czytać następnym razem (po ostatniej pełnej linii).
+fn lines(path: &Path, mut offset: u64, needles: &[&str], mut each: impl FnMut(Value)) -> u64 {
+    let Ok(mut file) = std::fs::File::open(path) else { return offset };
+    if file.seek(SeekFrom::Start(offset)).is_err() {
+        return offset;
+    }
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            // niedokończoną linię przeczytamy, gdy narzędzie dopisze resztę
+            Ok(n) if n > 0 && line.ends_with(b"\n") => offset += n as u64,
+            _ => return offset,
+        }
+        let Ok(text) = std::str::from_utf8(&line) else { continue };
+        if needles.iter().any(|n| text.contains(n))
+            && let Ok(v) = serde_json::from_str(text)
+        {
+            each(v);
+        }
+    }
+}
+
+fn parse_claude(path: &Path, data: &mut FileData) {
+    let offset = data.offset;
+    let end = lines(path, offset, &["\"usage\""], |v| {
+        let usage = &v["message"]["usage"];
+        if !usage.is_object() {
+            return;
+        }
+        let n = |k: &str| usage[k].as_u64().unwrap_or(0);
+        if data.project.as_os_str().is_empty() {
+            data.project = PathBuf::from(v["cwd"].as_str().unwrap_or_default());
+        }
+        let id = v["requestId"].as_str().or(v["message"]["id"].as_str()).or(v["uuid"].as_str());
+        let model = v["message"]["model"].as_str().unwrap_or("?").to_string();
+        data.replies.insert(
+            id.unwrap_or_default().to_string(),
+            (
+                model,
+                Tokens {
+                    input: n("input_tokens") + n("cache_creation_input_tokens"),
+                    output: n("output_tokens"),
+                    cached: n("cache_read_input_tokens"),
+                },
+            ),
+        );
+    });
+    data.offset = end;
+}
+
+fn parse_codex(path: &Path, data: &mut FileData) {
+    let modified = path.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+    // log podaje sumę narastająco, więc każdemu modelowi liczymy przyrost
+    let offset = data.offset;
+    let end = lines(path, offset, &["\"session_meta\"", "\"turn_context\"", "\"token_count\""], |v| {
+        let p = &v["payload"];
+        if v["type"] == "session_meta" {
+            data.project = PathBuf::from(p["cwd"].as_str().unwrap_or_default());
+            return;
+        }
+        if v["type"] == "turn_context" {
+            if let Some(m) = p["model"].as_str() {
+                data.model = m.to_string();
+            }
+            return;
+        }
+        let total = &p["info"]["total_token_usage"];
+        if total.is_object() {
+            let n = |k: &str| total[k].as_u64().unwrap_or(0);
+            let cached = n("cached_input_tokens");
+            let now = Tokens { input: n("input_tokens").saturating_sub(cached), output: n("output_tokens"), cached };
+            let step = Tokens {
+                input: now.input.saturating_sub(data.before.input),
+                output: now.output.saturating_sub(data.before.output),
+                cached: now.cached.saturating_sub(data.before.cached),
+            };
+            data.before = now;
+            if step.main() > 0 {
+                data.models.entry(if data.model.is_empty() { "?".into() } else { data.model.clone() }).or_default().add(step);
+            }
+        }
+        let limits: Vec<Limit> = ["primary", "secondary"]
+            .iter()
+            .filter_map(|key| {
+                let l = &p["rate_limits"][*key];
+                Some(Limit {
+                    label: window_name(l["window_minutes"].as_u64()?),
+                    used: l["used_percent"].as_f64()? as f32,
+                    resets: l["resets_at"].as_u64().unwrap_or(0),
+                })
+            })
+            .collect();
+        if !limits.is_empty() {
+            data.limits = Some((modified, limits));
+        }
+    });
+    data.offset = end;
+}
+
+fn window_name(minutes: u64) -> String {
+    match minutes {
+        0..=1439 => format!("{} godz.", minutes / 60),
+        10080 => "Tydzień".into(),
+        43200 => "Miesiąc".into(),
+        _ => format!("{} dni", minutes / 1440),
+    }
+}
+
+fn opencode(report: &mut Report) {
+    let db = home().join(".local/share/opencode/opencode.db");
+    let Ok(conn) = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return;
+    };
+    let Ok(mut query) = conn.prepare(
+        "select directory, sum(tokens_input + tokens_cache_write), sum(tokens_output + tokens_reasoning), \
+         sum(tokens_cache_read), coalesce(model, '') from session_v2 group by directory, model",
+    ) else {
+        return;
+    };
+    let rows = query.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?))
+    });
+    for (dir, input, output, cached, model) in rows.into_iter().flatten().flatten() {
+        let model = serde_json::from_str::<Value>(&model)
+            .ok()
+            .and_then(|m| m["id"].as_str().map(String::from))
+            .unwrap_or_else(|| "?".into());
+        let t = Tokens { input: input as u64, output: output as u64, cached: cached as u64 };
+        if t.main() > 0 {
+            report.tokens.entry((PathBuf::from(dir), "OpenCode", model)).or_default().add(t);
+        }
+    }
+}
+
+fn claude_limits() -> Option<Vec<Limit>> {
+    let text = std::fs::read_to_string(settings::file("limits")).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let out: Vec<Limit> = [("five_hour", "5 godz."), ("seven_day", "Tydzień")]
+        .iter()
+        .filter_map(|(key, label)| {
+            Some(Limit {
+                label: (*label).into(),
+                used: v[*key]["used_percentage"].as_f64()? as f32,
+                resets: v[*key]["resets_at"].as_u64().unwrap_or(0),
+            })
+        })
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
+/// Tryb paska statusu: Claude Code podaje nam na wejściu m.in. swoje limity.
+pub fn statusline() {
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    let Ok(v) = serde_json::from_str::<Value>(&input) else { return };
+    let limits = &v["rate_limits"];
+    let mut line = v["model"]["display_name"].as_str().unwrap_or("Claude").to_string();
+    if limits.is_object() {
+        let _ = std::fs::write(settings::file("limits"), limits.to_string());
+        for (key, label) in [("five_hour", "5h"), ("seven_day", "tydz.")] {
+            if let Some(p) = limits[key]["used_percentage"].as_f64() {
+                line.push_str(&format!(" · {label} {p:.0}%"));
+            }
+        }
+    }
+    println!("{line}");
+}
+
+/// Dodatkowe ustawienia tylko dla Claude'a uruchomionego stąd (nie ruszamy plików użytkownika).
+pub fn claude_args() -> Vec<String> {
+    let own = home().join(".claude/settings.json");
+    let has_own = std::fs::read_to_string(own)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|v| v.get("statusLine").is_some());
+    if has_own {
+        return Vec::new();
+    }
+    let Ok(exe) = std::env::current_exe() else { return Vec::new() };
+    let command = format!("\"{}\" --statusline", exe.to_string_lossy().replace('\\', "/"));
+    let path = settings::file("claude.json");
+    let body = serde_json::json!({ "statusLine": { "type": "command", "command": command } });
+    if std::fs::write(&path, body.to_string()).is_err() {
+        return Vec::new();
+    }
+    vec!["--settings".into(), path.to_string_lossy().into_owned()]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dopisane linie liczą się raz, a niedokończona czeka na resztę.
+    #[test]
+    fn reads_only_appended_lines() {
+        let path = std::env::temp_dir().join(format!("larp-usage-{}.jsonl", std::process::id()));
+        let line = |id: u32| format!("{{\"requestId\":\"{id}\",\"message\":{{\"model\":\"m\",\"usage\":{{\"output_tokens\":5}}}}}}");
+        std::fs::write(&path, format!("{}\n{}", line(1), line(2))).unwrap();
+        let mut data = FileData::default();
+        parse_claude(&path, &mut data);
+        assert_eq!(data.replies.len(), 1);
+        std::fs::write(&path, format!("{}\n{}\n{}\n", line(1), line(2), line(3))).unwrap();
+        parse_claude(&path, &mut data);
+        assert_eq!(data.replies.len(), 3);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Prawdziwe logi z tego komputera: skan nie może się wywrócić.
+    #[test]
+    fn scans_local_logs() {
+        let report = Scanner::default().scan();
+        let mut per_agent: BTreeMap<&str, u64> = BTreeMap::new();
+        for (agent, model, t) in report.by_model() {
+            println!("model {model}: {}", short(t.main()));
+            *per_agent.entry(agent).or_default() += t.main();
+        }
+        for (agent, total) in per_agent {
+            println!("{agent}: {}", short(total));
+        }
+        for (agent, limits) in &report.limits {
+            for l in limits {
+                println!("limit {agent} {}: {}%", l.label, l.used);
+            }
+        }
+    }
+}

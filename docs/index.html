@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Larp Terminal</title>
+  <meta name="description" content="Lekkie okno do pracy z asystentami AI na Windowsie: terminale, pliki i zmiany w jednym miejscu.">
+  <meta name="theme-color" content="#0e0e0f">
+  <meta name="color-scheme" content="dark">
+  <link rel="icon" type="image/png" href="logo.png">
+  <link rel="canonical" href="https://larpclient.github.io/larp-terminal/">
+  <meta property="og:title" content="Larp Terminal">
+  <meta property="og:description" content="Asystenci AI, pliki i zmiany w jednym oknie.">
+  <meta property="og:image" content="https://larpclient.github.io/larp-terminal/logo.png">
+  <style>
+    :root { --bg:#0e0e0f; --surface:#161618; --line:#2a2a2e; --text:#f4f4f5; --muted:#9b9ba1; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font: 17px/1.6 "Segoe UI Variable Display","Segoe UI",system-ui,sans-serif; -webkit-font-smoothing: antialiased; }
+    a { color: inherit; text-decoration: none; }
+    :focus-visible { outline: 2px solid #fff; outline-offset: 3px; }
+    .wrap { width: min(960px, 100% - 40px); margin-inline: auto; }
+    header { display: flex; justify-content: space-between; align-items: center; height: 68px; font-size: 14px; color: var(--muted); }
+    header a:hover { color: var(--text); }
+    .hero { text-align: center; padding: 72px 0 80px; }
+    .hero img { width: 128px; height: 128px; border-radius: 28px; }
+    h1 { font-size: clamp(44px, 8vw, 80px); letter-spacing: -.03em; line-height: 1.05; margin-top: 28px; }
+    .hero p { color: var(--muted); font-size: 20px; max-width: 34ch; margin: 18px auto 0; }
+    .btns { display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; margin-top: 36px; }
+    .btn { display: inline-block; padding: 14px 26px; border-radius: 14px; border: 1px solid var(--line); font-weight: 600; transition: background .2s, transform .2s; }
+    .btn:hover { background: var(--surface); transform: translateY(-2px); }
+    .btn.primary { background: #fff; color: #000; border-color: #fff; }
+    .btn.primary:hover { background: #d8d8da; }
+    .meta { font-size: 13px; color: var(--muted); margin-top: 16px; }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; padding-bottom: 80px; }
+    .card { background: var(--surface); border: 1px solid var(--line); border-radius: 18px; padding: 24px; transition: border-color .25s; }
+    .card:hover { border-color: #55555c; }
+    .card h2 { font-size: 17px; margin-bottom: 8px; }
+    .card p { color: var(--muted); font-size: 15px; }
+    footer { border-top: 1px solid var(--line); padding: 26px 0 40px; color: var(--muted); font-size: 14px; }
+    @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } .hero { padding: 40px 0 56px; } }
+    @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <a href="https://larpclient.github.io/projects/">← Larp Ecosystem</a>
+      <a href="https://github.com/LarpClient/larp-terminal">GitHub</a>
+    </header>
+
+    <main>
+      <section class="hero">
+        <img src="logo.png" alt="">
+        <h1>Larp Terminal</h1>
+        <p>Twoi asystenci AI, pliki i zmiany w jednym lekkim oknie.</p>
+        <div class="btns">
+          <a class="btn primary" href="https://github.com/LarpClient/larp-terminal/releases/latest/download/LarpTerminal-Setup.exe">Pobierz na Windowsa</a>
+          <a class="btn" href="https://github.com/LarpClient/larp-terminal">Zobacz kod</a>
+        </div>
+        <div class="meta">Darmowy · Windows 10 i 11 · napisany w Ruście</div>
+      </section>
+
+      <section class="grid">
+        <div class="card"><h2>Kilku asystentów naraz</h2><p>Claude Code, Codex, OpenCode i inne. Model wybierasz z listy, bez ponownego logowania.</p></div>
+        <div class="card"><h2>Widzisz każdą zmianę</h2><p>Dodane i usunięte linie podświetlone od razu. Zatwierdzasz albo cofasz jednym kliknięciem.</p></div>
+        <div class="card"><h2>Wiele projektów</h2><p>Karty jak w przeglądarce i podgląd wszystkich asystentów na jednym ekranie.</p></div>
+        <div class="card"><h2>Zbuduj i uruchom</h2><p>Wynik na żywo, a gdy coś nie działa, błąd trafia do asystenta.</p></div>
+        <div class="card"><h2>Zużycie i limity</h2><p>Ile tokenów poszło na który model i projekt, liczone na Twoim komputerze.</p></div>
+        <div class="card"><h2>Twój wygląd</h2><p>Gwiazdy, zorza, ocean albo własne zdjęcie. Do tego pasek z muzyką.</p></div>
+      </section>
+    </main>
+
+    <footer>Instalator nie jest podpisany cyfrowo, więc Windows może poprosić o potwierdzenie.</footer>
+  </div>
+</body>
+</html>

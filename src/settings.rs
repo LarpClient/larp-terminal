@@ -1,0 +1,104 @@
+//! Ustawienia zapisywane obok programu.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
+pub enum Background {
+    // stary wybór "Glass" przechodzi na gwiazdy, reszta ustawień zostaje
+    #[serde(alias = "Glass")]
+    Stars,
+    Aurora,
+    Sunset,
+    Ocean,
+    Forest,
+    Plain,
+    Image,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
+pub enum Animation {
+    Off,
+    Soft,
+    Shine,
+    Neon,
+    Spring,
+}
+
+pub const ACCENTS: [(&str, [u8; 3]); 6] = [
+    ("Fiolet", [150, 105, 255]),
+    ("Niebieski", [70, 160, 255]),
+    ("Różowy", [255, 100, 170]),
+    ("Zielony", [70, 205, 140]),
+    ("Pomarańczowy", [255, 150, 70]),
+    ("Biały", [215, 218, 228]),
+];
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub background: Background,
+    pub animation: Animation,
+    /// Numer koloru z [`ACCENTS`].
+    pub accent: usize,
+    /// Ścieżka własnego zdjęcia na tło.
+    pub image: Option<String>,
+    /// Przyciemnienie zdjęcia, 0..1.
+    pub dim: f32,
+    pub top_only: bool,
+    pub star_density: f32,
+    pub speed: f32,
+    pub follow: bool,
+    pub notify: bool,
+    pub show_media: bool,
+    pub zoom: f32,
+    /// Asystent wybrany ostatnio na ekranie nowej rozmowy.
+    pub last_agent: String,
+    /// Folder projektu -> [polecenie budowania, polecenie uruchamiania].
+    pub commands: std::collections::BTreeMap<String, [String; 2]>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            background: Background::Stars,
+            animation: Animation::Shine,
+            accent: 0,
+            image: None,
+            dim: 0.45,
+            top_only: false,
+            star_density: 1.0,
+            speed: 1.0,
+            follow: true,
+            notify: true,
+            show_media: true,
+            zoom: 1.0,
+            last_agent: String::new(),
+            commands: Default::default(),
+        }
+    }
+}
+
+/// Czy to plik stanu samego programu (leży obok exe i ma jego nazwę).
+pub fn is_own(path: &std::path::Path) -> bool {
+    ["settings", "recent", "limits", "claude.json", "glass.log"].iter().any(|ext| path == file(ext))
+}
+
+pub fn file(ext: &str) -> PathBuf {
+    std::env::current_exe().unwrap_or_default().with_extension(ext)
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        std::fs::read_to_string(file("settings"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(file("settings"), text);
+        }
+    }
+}
