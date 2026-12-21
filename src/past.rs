@@ -1,7 +1,8 @@
 //! Wcześniejsze rozmowy w otwartym projekcie (Claude Code i Codex), żeby dało się je wznowić.
 
+use crate::store;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -14,12 +15,14 @@ pub struct PastChat {
     pub title: String,
     pub at: SystemTime,
     pub path: PathBuf,
+    /// Czat zapisany przez Larp Terminal (z całym zespołem), a nie sama sesja narzędzia.
+    pub saved: bool,
 }
 
 #[derive(Default)]
 struct Shared {
-    root: PathBuf,
-    chats: Vec<PastChat>,
+    roots: Vec<PathBuf>,
+    chats: HashMap<PathBuf, Vec<PastChat>>,
 }
 
 pub struct Past {
@@ -32,19 +35,22 @@ impl Past {
         let data = shared.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let mut cache: HashMap<PathBuf, (SystemTime, Option<(PathBuf, PastChat)>)> = HashMap::new();
-            let mut done = (PathBuf::new(), SystemTime::UNIX_EPOCH);
+            let mut cache = Cache::new();
+            let mut done = (Vec::new(), SystemTime::UNIX_EPOCH);
+            let mut version = 0;
             loop {
-                let root = data.lock().unwrap().root.clone();
-                let due = done.0 != root || done.1.elapsed().unwrap_or_default() > Duration::from_secs(20);
-                if due && !root.as_os_str().is_empty() {
-                    let chats = scan(&root, &mut cache);
-                    let mut s = data.lock().unwrap();
-                    if s.root == root {
-                        s.chats = chats;
+                let roots = data.lock().unwrap().roots.clone();
+                let due = done.0 != roots
+                    || version != store::changes()
+                    || done.1.elapsed().unwrap_or_default() > Duration::from_secs(20);
+                if due && !roots.is_empty() {
+                    version = store::changes();
+                    for root in &roots {
+                        let chats = scan(root, &mut cache);
+                        data.lock().unwrap().chats.insert(root.clone(), chats);
                         ctx.request_repaint();
                     }
-                    done = (root, SystemTime::now());
+                    done = (roots, SystemTime::now());
                 }
                 std::thread::sleep(Duration::from_millis(400));
             }
@@ -52,14 +58,13 @@ impl Past {
         Self { shared }
     }
 
-    /// Rozmowy dla projektu; przy zmianie projektu lista chwilę się ładuje.
-    pub fn for_project(&self, root: &Path) -> Vec<PastChat> {
+    /// Rozmowy kolejnych projektów; nowo dodany chwilę się ładuje.
+    pub fn for_projects(&self, roots: &[PathBuf]) -> Vec<Vec<PastChat>> {
         let mut s = self.shared.lock().unwrap();
-        if s.root != root {
-            s.root = root.to_path_buf();
-            s.chats.clear();
+        if s.roots != roots {
+            s.roots = roots.to_vec();
         }
-        s.chats.clone()
+        roots.iter().map(|r| s.chats.get(r).cloned().unwrap_or_default()).collect()
     }
 }
 
@@ -70,6 +75,11 @@ fn home() -> PathBuf {
 /// Claude nazywa folder z rozmowami po ścieżce projektu, ze znakami specjalnymi jako `-`.
 pub fn claude_folder(root: &Path) -> String {
     root.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
+/// Rozmowy, które zespół otworzył dla pomocników; na liście zostaje tylko ta lidera.
+fn helper(line: &str) -> bool {
+    line.contains("[Larp Terminal] Pracujesz w zespole")
 }
 
 /// Jedna linijka tytułu z dłuższej wiadomości. Wpisy techniczne (`<...>`) pomijamy.
@@ -100,6 +110,9 @@ fn claude_chat(path: &Path) -> Option<PastChat> {
     let mut first = None;
     let mut named = None;
     for line in edges(path) {
+        if first.is_none() && helper(&line) {
+            return None;
+        }
         let custom = line.contains("\"custom-title\"");
         if !custom && (first.is_some() || !line.contains("\"type\":\"user\"")) {
             continue;
@@ -121,6 +134,7 @@ fn claude_chat(path: &Path) -> Option<PastChat> {
         title: named.or(first)?,
         at: path.metadata().ok()?.modified().ok()?,
         path: path.to_path_buf(),
+        saved: false,
     })
 }
 
@@ -130,6 +144,9 @@ fn codex_chat(path: &Path) -> Option<(PathBuf, PastChat)> {
     for line in BufReader::new(file).lines().map_while(Result::ok).take(400) {
         if !line.contains("\"session_meta\"") && !line.contains("\"user_message\"") {
             continue;
+        }
+        if helper(&line) {
+            return None;
         }
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
         let p = &v["payload"];
@@ -144,7 +161,7 @@ fn codex_chat(path: &Path) -> Option<(PathBuf, PastChat)> {
         }
     }
     let at = path.metadata().ok()?.modified().ok()?;
-    let chat = PastChat { agent: "Codex", id: id?, title: title?, at, path: path.to_path_buf() };
+    let chat = PastChat { agent: "Codex", id: id?, title: title?, at, path: path.to_path_buf(), saved: false };
     Some((cwd?, chat))
 }
 
@@ -169,7 +186,6 @@ fn scan(root: &Path, cache: &mut Cache) -> Vec<PastChat> {
     jsonl(&home().join(".claude/projects").join(claude_folder(root)), 0, &mut files);
     let claude_count = files.len();
     jsonl(&home().join(".codex/sessions"), 4, &mut files);
-    let norm = |p: &Path| p.to_string_lossy().to_lowercase().replace('/', "\\");
     let mut chats = Vec::new();
     for (i, path) in files.into_iter().enumerate() {
         let Ok(at) = path.metadata().and_then(|m| m.modified()) else { continue };
@@ -187,9 +203,58 @@ fn scan(root: &Path, cache: &mut Cache) -> Vec<PastChat> {
             chats.push(chat.clone());
         }
     }
+    chats.extend(opencode_chats(root));
+    // czaty zapisane przez program zastępują pojedyncze sesje, z których się składają
+    let mut known = HashSet::new();
+    let mut own = Vec::new();
+    let entries = std::fs::read_dir(store::dir()).into_iter().flatten().flatten();
+    for path in entries.map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")) {
+        let (Some(saved), Ok(at)) = (store::load(&path), path.metadata().and_then(|m| m.modified())) else { continue };
+        if norm(Path::new(&saved.root)) != norm(root) {
+            continue;
+        }
+        known.extend(saved.seats.iter().filter_map(|s| s.session.clone()));
+        let Some(leader) = saved.seats.first() else { continue };
+        let Some(agent) = ["Claude Code", "Codex", "OpenCode", "Antigravity"].into_iter().find(|a| *a == leader.agent) else { continue };
+        own.push(PastChat { agent, id: saved.id, title: saved.title, at, path, saved: true });
+    }
+    chats.retain(|c| !known.contains(&c.id));
+    chats.extend(own);
     chats.sort_by_key(|c| std::cmp::Reverse(c.at));
-    chats.truncate(30);
+    chats.truncate(40);
     chats
+}
+
+fn norm(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase().replace('/', "\\")
+}
+
+/// Rozmowy OpenCode dla folderu, bez tych, które zespół otworzył dla pomocników.
+fn opencode_chats(root: &Path) -> Vec<PastChat> {
+    use rusqlite::{Connection, OpenFlags};
+    let database = home().join(".local/share/opencode/opencode.db");
+    let Ok(db) = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY) else { return Vec::new() };
+    let sql = "select s.id, s.directory, s.time_updated, \
+               (select data from session_message m where m.session_id = s.id and m.type = 'user' order by m.seq limit 1) \
+               from session_v2 s where s.parent_id is null order by s.time_updated desc limit 300";
+    let Ok(mut query) = db.prepare(sql) else { return Vec::new() };
+    let rows = query.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<String>>(3)?))
+    });
+    let Ok(rows) = rows else { return Vec::new() };
+    rows.flatten()
+        .filter(|(_, directory, _, _)| norm(Path::new(directory)) == norm(root))
+        .filter_map(|(id, _, updated, first)| {
+            let first = first?;
+            if helper(&first) {
+                return None;
+            }
+            let title = title_from(serde_json::from_str::<Value>(&first).ok()?["text"].as_str()?)?;
+            let at = SystemTime::UNIX_EPOCH + Duration::from_millis(updated.try_into().ok()?);
+            Some(PastChat { agent: "OpenCode", id, title, at, path: database.clone(), saved: false })
+        })
+        .take(20)
+        .collect()
 }
 
 #[cfg(test)]
@@ -203,14 +268,46 @@ mod tests {
         assert_eq!(title_from("<system-reminder>"), None);
     }
 
+    #[test]
+    fn saved_team_chat_comes_back_once() {
+        use crate::talk::{Item, Seat, Talk};
+        let root = std::env::temp_dir().join(format!("larp-project-{}", std::process::id()));
+        let seat = || Seat::new("OpenCode", Path::new("x"), None, None);
+        {
+            let mut talk = Talk::new(&root, seat());
+            talk.seats.push(Seat::new("Claude Code", Path::new("x"), None, None));
+            talk.resume("ses_leader", vec![Item::User("zrób symulator".into()), Item::Text("robię".into())]);
+            talk.title = "zrób symulator".into();
+            talk.touch();
+        } // zamknięcie czatu zapisuje go
+        let chats = scan(&root, &mut Cache::new());
+        assert_eq!(chats.len(), 1);
+        assert!(chats[0].saved && chats[0].title == "zrób symulator");
+        let saved = store::load(&chats[0].path).unwrap();
+        let talk = Talk::restore(&root, saved, vec![seat(), seat()]).unwrap();
+        assert!(talk.log.len() == 2 && talk.seats.len() == 2 && talk.holds("ses_leader"));
+        let _ = std::fs::remove_dir_all(store::dir());
+    }
+
+    /// Co lista pokaże dla folderu z `LARP_ROOT` i ile wpisów ma każda rozmowa.
+    #[test]
+    #[ignore]
+    fn shows_chats_of_a_folder() {
+        let root = PathBuf::from(std::env::var("LARP_ROOT").unwrap());
+        for chat in scan(&root, &mut Cache::new()).iter().filter(|c| !c.saved) {
+            let items = crate::talk::history(chat.agent, &chat.path, &chat.id);
+            println!("{} | {} | {} wpisów", chat.agent, chat.title, items.len());
+        }
+    }
+
     /// Prawdziwe logi z tego komputera: folder wyżej ma rozmowy, mają tytuły i nic się nie wywraca.
     #[test]
     fn lists_local_chats() {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let chats = scan(parent, &mut Cache::new());
         println!("rozmowy: {}", chats.len());
-        for chat in chats.iter().take(5) {
-            let items = crate::talk::history(chat.agent, &chat.path);
+        for chat in chats.iter().filter(|c| !c.saved).take(5) {
+            let items = crate::talk::history(chat.agent, &chat.path, &chat.id);
             println!("{}: {} wpisów w czacie", chat.agent, items.len());
             assert!(!items.is_empty(), "pusta historia: {}", chat.path.display());
         }

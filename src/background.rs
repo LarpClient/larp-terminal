@@ -13,12 +13,14 @@ pub fn name(b: Background) -> &'static str {
         Background::Forest => "Las",
         Background::Plain => "Czarny",
         Background::Image => "Twoje zdjęcie",
+        Background::Lucid => "Lucid",
+        Background::LiquidGlass => "Liquid Glass",
     }
 }
 
 /// Czy tło się rusza i trzeba je odświeżać.
 pub fn animated(b: Background) -> bool {
-    !matches!(b, Background::Plain | Background::Image | Background::Sunset)
+    !matches!(b, Background::Plain | Background::Image | Background::Sunset | Background::Lucid)
 }
 
 fn rgb(c: (u8, u8, u8)) -> Color32 {
@@ -91,6 +93,21 @@ pub fn paint(painter: &Painter, rect: Rect, settings: &Settings, kind: Backgroun
     match kind {
         Background::Plain => {
             painter.rect_filled(rect, 0.0, crate::theme::PANEL);
+        }
+        Background::Lucid => {
+            gradient(painter, rect, [rgb((20, 20, 21)), rgb((14, 14, 15)), rgb((10, 10, 11)), rgb((16, 16, 17))]);
+        }
+        Background::LiquidGlass => {
+            // neutralne, bez własnego koloru: barwy daje to, co widać za oknem
+            gradient(painter, rect, [rgb((30, 30, 31)), rgb((17, 17, 18)), rgb((12, 12, 13)), rgb((22, 22, 23))]);
+            let drift = |speed: f32, phase: f32| (t * speed + phase).sin();
+            let spots = [
+                (at(0.2 + 0.1 * drift(0.13, 0.0), 0.15 + 0.1 * drift(0.11, 1.0)), 0.3),
+                (at(0.8 + 0.1 * drift(0.09, 2.0), 0.85 + 0.08 * drift(0.15, 3.0)), 0.28),
+            ];
+            for (center, radius) in spots {
+                blob(painter, center, round(radius), Color32::from_white_alpha(14));
+            }
         }
         Background::Stars => stars::paint(painter, rect, time, settings.star_density, settings.speed),
         Background::Aurora => {

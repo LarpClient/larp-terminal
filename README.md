@@ -17,15 +17,16 @@
 
 ## Co potrafi
 
-- **Normalny czat zamiast terminala:** Claude Code, Codex i OpenCode odpowiadają w dymkach; widać, co czytają i zmieniają, a Claude pyta o zgodę przyciskami „Zezwól” i „Odmów”.
-- **Jedno pole do pisania:** wybierasz asystenta i model z listy, piszesz i wysyłasz. Wcześniejsze rozmowy Claude Code i Codex wznawiasz jednym kliknięciem.
-- **Kilku asystentów naraz:** Claude Code, Codex i OpenCode jako czaty, a Antigravity CLI, Gemini CLI i PowerShell jako terminale, obok siebie na jednym ekranie.
+- **Normalny czat zamiast terminala:** Claude Code, Codex, OpenCode i Antigravity odpowiadają w dymkach; widać, co czytają i zmieniają, a Claude pyta o zgodę przyciskami „Zezwól” i „Odmów”.
+- **Jedno pole do pisania:** wybierasz asystenta i model z listy, piszesz albo mówisz (rozpoznawanie mowy działa na Twoim komputerze).
+- **Zespół AI:** kilka modeli dzieli się rolami i pracuje jednocześnie nad jednym projektem; lider planuje i sprawdza.
 - **Widać, co się zmieniło:** zmienione pliki otwierają się same, z dodanymi i usuniętymi liniami. Zmiany można zatwierdzić albo cofnąć.
-- **Kilka projektów:** karty jak w przeglądarce i podgląd wszystkich asystentów na jednym ekranie.
+- **Kilka projektów:** karty jak w przeglądarce, rozmowy pogrupowane po projektach i zapisywane na dysku.
+- **Konta i aktualizacje:** instalacja i logowanie asystentów z programu, a nowa wersja instaluje się jednym przyciskiem.
 - **Zbuduj i Uruchom:** z wynikiem na żywo i przyciskiem „Napraw z AI”.
-- **Zużycie i limity:** tokeny na model, projekt i narzędzie oraz limity Claude Code i Codex.
+- **Zużycie i limity:** tokeny na model, projekt i narzędzie oraz limity Claude Code, Codex i Antigravity.
 - **Edytor i pliki:** panel z prawej strony, drzewo z kolorami typów, wyszukiwanie (`Ctrl+K` pliki, `Ctrl+F` tekst), menu pod prawym przyciskiem.
-- **Wygląd:** tła (gwiazdy, zorza, ocean i inne albo własne zdjęcie), animacje przycisków, kolor motywu.
+- **Wygląd:** tła (także przezroczyste Lucid i Liquid Glass, gwiazdy, zorza albo własne zdjęcie), animacje przycisków, kolor motywu.
 - **Muzyka:** pasek „co teraz leci” z przewijaniem utworów (Larpify, Spotify, przeglądarka).
 
 ## Instalacja
@@ -39,12 +40,13 @@ Odinstalujesz go w Ustawieniach Windows → Aplikacje.
 
 ## Prywatność
 
-Larp Terminal sam niczego nie wysyła do sieci. Zużycie tokenów liczy z logów zapisanych na Twoim dysku,
-a stan logowania sprawdza lokalnie. Asystenci, których w nim uruchamiasz, działają tak jak zwykle.
+Larp Terminal nie wysyła nigdzie Twoich plików, rozmów ani głosu. Sam łączy się z siecią tylko po to, żeby
+sprawdzić na GitHubie, czy jest nowa wersja (można to wyłączyć w Ustawieniach), i pobrać model mowy, gdy
+o to poprosisz. Zużycie tokenów liczy z logów na Twoim dysku. Asystenci, których w nim uruchamiasz, działają tak jak zwykle.
 
 ## Budowanie ze źródeł
 
-Potrzebny jest [Rust](https://rustup.rs) z narzędziami MSVC.
+Potrzebne są [Rust](https://rustup.rs) z narzędziami MSVC, CMake i LLVM (`libclang`, zmienna `LIBCLANG_PATH`) do rozpoznawania mowy.
 
 ```powershell
 cargo build --release
@@ -62,5 +64,6 @@ Testy: `cargo test --release`.
 
 - Tylko Windows 10 i 11.
 - Limit Claude Code pojawia się po pierwszej odpowiedzi Claude'a uruchomionego z programu (plany Pro i Max).
-- Codex w czacie nie pyta o zgodę: zmienia pliki tylko w obrębie projektu. OpenCode działa według swoich ustawień zgód.
-- OpenCode i Antigravity nie zapisują limitów na dysku, więc ich nie ma.
+- Codex w czacie nie pyta o zgodę: zmienia pliki tylko w obrębie projektu. Antigravity odrzuca to, na co nie ma zgody w wybranym trybie. OpenCode działa według swoich ustawień.
+- Tryb „Pełny dostęp” pozwala AI bez pytania zmieniać i kasować pliki na całym komputerze.
+- OpenCode nie zapisuje limitów na dysku, więc ich nie ma.

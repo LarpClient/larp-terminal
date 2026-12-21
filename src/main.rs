@@ -1,6 +1,7 @@
 //! Larp Terminal: podgląd i edycja plików obok terminali z narzędziami AI.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod accounts;
 mod agents;
 mod auth;
 mod background;
@@ -19,12 +20,16 @@ mod settings;
 mod settings_ui;
 mod sidebar;
 mod stars;
+mod store;
 mod talk;
 mod talk_view;
 mod term;
 mod theme;
 mod topbar;
+mod update;
 mod usage;
+mod voice;
+mod win;
 mod window;
 mod workspaces;
 
@@ -41,7 +46,7 @@ use usage::{short, Report, Usage};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use talk::Talk;
+use talk::{Seat, Talk};
 use term::Terminal;
 
 /// Gotowe polecenia dla osób, które nie wiedzą, jak zacząć.
@@ -116,6 +121,10 @@ pub struct App {
     pick: usize,
     model_filter: String,
     past: past::Past,
+    /// Ostatnio ustawione krycie okna.
+    opacity: u8,
+    /// Czy już mrugnęliśmy, że któryś asystent czeka na zgodę.
+    asked: bool,
 }
 
 fn state_file(ext: &str) -> PathBuf {
@@ -160,11 +169,11 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
         setup_style(&cc.egui_ctx);
         let agents = agents::detect(&cc.egui_ctx);
-        let claude = agents.iter().find(|a| a.name == "Claude Code").map(|a| a.exe.clone());
+        let tools = agents.iter().map(|a| (a.name, a.exe.clone())).collect();
         let mut app = Self {
             project: Project::open(&cc.egui_ctx, root.clone()),
             agents,
-            auth: Auth::start(&cc.egui_ctx, claude),
+            auth: Auth::start(&cc.egui_ctx, tools),
             image: None,
             parked: Vec::new(),
             tabs: vec![root.clone()],
@@ -204,9 +213,14 @@ impl App {
             pick: 0,
             model_filter: String::new(),
             past: past::Past::start(&cc.egui_ctx),
+            opacity: 255,
+            asked: false,
         };
         app.pick = app.agents.iter().position(|a| a.name == app.settings.last_agent).unwrap_or(0);
         app.apply_look(&cc.egui_ctx);
+        if app.settings.check_updates {
+            update::start(&cc.egui_ctx);
+        }
         app.remember(&root);
         app
     }
@@ -319,10 +333,6 @@ impl App {
         }
     }
 
-    fn start(&mut self, ctx: &egui::Context, index: usize) {
-        self.launch(ctx, index, None, None, None);
-    }
-
     /// Nowa albo wznowiona rozmowa, od razu z poleceniem, jeśli jest.
     fn launch(
         &mut self,
@@ -339,13 +349,47 @@ impl App {
         if let Some(model) = &model {
             title = format!("{title} · {}", model.rsplit('/').next().unwrap_or(model));
         }
+        // zapisany czat wraca w całości, z tym samym zespołem
+        if let Some(past) = resume.filter(|p| p.saved) {
+            let Some(saved) = store::load(&past.path) else {
+                self.status = "Nie udało się wczytać tej rozmowy.".into();
+                return;
+            };
+            let seats: Vec<Seat> = saved
+                .seats
+                .iter()
+                .filter_map(|s| {
+                    let a = self.agents.iter().find(|a| a.name == s.agent)?;
+                    Some(Seat::new(a.name, &a.exe, s.model.clone(), s.effort.clone()))
+                })
+                .collect();
+            if seats.len() != saved.seats.len() {
+                self.status = "Brakuje któregoś z narzędzi AI z tej rozmowy.".into();
+                return;
+            }
+            let Some(mut chat) = Talk::restore(&self.project.root, saved, seats) else { return };
+            chat.permission = self.settings.permission.clone();
+            self.terminals.push(Session::new(title, agent.name, topic, Body::Talk(Box::new(chat))));
+            self.active_term = self.terminals.len() - 1;
+            self.home = false;
+            self.overview = false;
+            return;
+        }
         let body = if talk::supports(agent.name) {
-            let mut chat = Talk::new(agent.name, &agent.exe, &self.project.root);
-            chat.model = model;
-            chat.effort = agent.effort.clone().filter(|_| resume.is_none());
+            let effort = agent.effort.clone().filter(|_| resume.is_none());
+            let mut chat = Talk::new(&self.project.root, Seat::new(agent.name, &agent.exe, model, effort));
+            // w nowej rozmowie dołączają modele przypisane do projektu
+            if resume.is_none() {
+                for m in self.team() {
+                    if let Some(a) = self.agents.iter().find(|a| a.name == m.agent) {
+                        chat.seats.push(Seat::new(a.name, &a.exe, m.model, m.effort));
+                    }
+                }
+            }
             chat.permission = self.settings.permission.clone();
             if let Some(past) = resume {
-                chat.resume(&past.id, talk::history(past.agent, &past.path));
+                chat.resume(&past.id, talk::history(past.agent, &past.path, &past.id));
+                chat.title = past.title.clone();
             }
             if let Some(prompt) = prompt {
                 chat.send(ctx, prompt);
@@ -371,6 +415,22 @@ impl App {
         self.active_term = self.terminals.len() - 1;
         self.home = false;
         self.overview = false;
+    }
+
+    /// Dodatkowe modele otwartego projektu.
+    pub fn team(&self) -> Vec<settings::Member> {
+        let key = self.project.root.to_string_lossy();
+        self.settings.teams.get(key.as_ref()).cloned().unwrap_or_default()
+    }
+
+    pub fn set_team(&mut self, team: Vec<settings::Member>) {
+        let key = self.project.root.to_string_lossy().into_owned();
+        if team.is_empty() {
+            self.settings.teams.remove(&key);
+        } else {
+            self.settings.teams.insert(key, team);
+        }
+        self.settings.save();
     }
 
     pub fn pick_folder(&mut self, ctx: &egui::Context) {
@@ -512,21 +572,18 @@ impl App {
         }
         let report = self.usage.report.lock().unwrap().clone();
         let mut open = true;
-        egui::Window::new("Zużycie tokenów i limity")
+        egui::Window::new("Konta, limity i zużycie")
             .open(&mut open)
             .collapsible(false)
             .default_width(620.0)
             .show(ctx, |ui| {
+                egui::ScrollArea::vertical().id_salt("accounts").max_height(380.0).show(ui, |ui| {
+                    self.accounts_section(ui, &report);
+                });
                 if !report.ready {
                     ui.label("Liczę…");
                     return;
                 }
-                theme::heading(ui, "LIMITY");
-                for name in ["Claude Code", "Codex"] {
-                    ui.label(RichText::new(name).strong());
-                    limits(ui, &report, name);
-                }
-                ui.colored_label(theme::MUTED, "OpenCode i Antigravity nie zapisują limitów na dysku.");
                 ui.separator();
                 theme::heading(ui, "TEN PROJEKT");
                 for name in ["Claude Code", "Codex", "OpenCode"] {
@@ -566,7 +623,8 @@ impl App {
                     });
                 });
             });
-        self.show_usage = open;
+        // przycisk w środku (np. „Zaloguj”) sam zamyka okno
+        self.show_usage &= open;
     }
 
     fn bottom_bar(&mut self, ui: &mut egui::Ui) {
@@ -731,16 +789,6 @@ impl App {
         }
     }
 
-    /// Otwiera PowerShell z gotowym poleceniem; uruchamia je dopiero Enter użytkownika.
-    fn type_agy_install(&mut self, ctx: &egui::Context) {
-        let Some(shell) = self.agents.iter().position(|a| a.name == "PowerShell") else { return };
-        self.start(ctx, shell);
-        if let Some(t) = self.terminals.last_mut() {
-            t.type_text("irm https://antigravity.google/cli/install.ps1 | iex");
-        }
-        self.status = "Naciśnij Enter, żeby zainstalować. Potem uruchom program od nowa.".into();
-    }
-
     /// Zamknięcie nie może po cichu zgubić zmian ani przerwać pracy asystentów.
     fn guard_quit(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.quit_allowed {
@@ -797,6 +845,17 @@ impl App {
         if any {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
+        let asking = self.terminals.iter().any(Session::asking)
+            || self.parked.iter().any(|p| p.terminals.iter().any(Session::asking));
+        if asking && !self.asked && self.settings.notify {
+            self.status = "Asystent czeka na Twoją zgodę.".into();
+            if !ctx.input(|i| i.focused) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+            }
+        }
+        self.asked = asking;
         let Some(message) = finished.pop() else { return };
         if self.settings.notify {
             self.status = message;
@@ -817,7 +876,9 @@ co zrobiłeś i co zostało, żeby następne AI mogło kontynuować.\n\n\
 /// Paski zużycia limitów jednego narzędzia.
 fn limits(ui: &mut egui::Ui, report: &Report, agent: &str) {
     let Some(list) = report.limits.get(agent) else {
-        let why = if agent == "Claude Code" {
+        let why = if agent == "Antigravity" {
+            "Limit pojawi się po zalogowaniu."
+        } else if agent == "Claude Code" {
             "Limit pojawi się po pierwszej odpowiedzi Claude'a uruchomionego tutaj."
         } else {
             "Limit pojawi się po pierwszym użyciu."
@@ -859,8 +920,19 @@ impl eframe::App for App {
         theme::BG.to_normalized_gamma_f32()
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let opacity = if matches!(self.settings.background, Background::Lucid | Background::LiquidGlass) {
+            ((1.0 - self.settings.see_through.clamp(0.0, 0.7)) * 255.0) as u8
+        } else {
+            255
+        };
+        // okno potrafi zgubić przezroczystość (np. po powiększeniu), więc pilnujemy jej co klatkę
+        if opacity != 255 || self.opacity != 255 {
+            win::set_opacity(frame, opacity);
+            self.opacity = opacity;
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
         self.shortcuts(&ctx);
         self.apply_disk_changes();
         self.check_finished(&ctx);
@@ -886,7 +958,7 @@ impl eframe::App for App {
         let kind = self.settings.background;
         let time = ctx.input(|i| i.time);
         let texture = self.image.as_ref().map(|i| &i.1);
-        if self.settings.top_only && kind != Background::Plain {
+        if self.settings.top_only && !matches!(kind, Background::Plain | Background::Lucid | Background::LiquidGlass) {
             ui.painter().rect_filled(screen, 0.0, theme::BG);
             let strip = egui::Rect::from_min_size(screen.min, egui::vec2(width, 48.0));
             background::paint(&ui.painter_at(strip), strip, &self.settings, kind, time, texture);
@@ -899,33 +971,36 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(if focused { 50 } else { 250 }));
         }
 
-        egui::Panel::top("top").frame(top).show_separator_line(false).show(ui, |ui| self.top_bar(ui));
+        let strip = egui::Panel::top("top").frame(top).show_separator_line(false).show(ui, |ui| self.top_bar(ui));
+        theme::glass_slab(ui.painter(), strip.response.rect.shrink(3.0), 16.0);
         egui::Panel::bottom("media").frame(bar).show_separator_line(false).show(ui, |ui| self.bottom_bar(ui));
 
         if self.overview {
             egui::CentralPanel::default().frame(main).show(ui, |ui| self.overview_panel(ui));
         } else {
             if self.show_nav {
-                egui::Panel::left("nav")
+                let nav = egui::Panel::left("nav")
                     .frame(side)
                     .show_separator_line(false)
                     .resizable(true)
                     .default_size(250.0)
                     .size_range(190.0..=(width * 0.3).max(250.0))
                     .show(ui, |ui| self.nav_panel(ui));
+                theme::glass_slab(ui.painter(), nav.response.rect.shrink(4.0), 20.0);
             }
             if self.show_side {
                 // z otwartym plikiem panel jest szerszy niż z samym drzewem
                 let (id, size) = if self.docs.is_empty() { ("side-tree", 300.0) } else { ("side-file", width * 0.46) };
-                egui::Panel::right(id)
+                let files = egui::Panel::right(id)
                     .frame(side)
                     .show_separator_line(false)
                     .resizable(true)
                     .default_size(size)
                     .size_range(240.0..=(width * 0.65).max(size))
                     .show(ui, |ui| self.side_panel(ui));
+                theme::glass_slab(ui.painter(), files.response.rect.shrink(4.0), 20.0);
             }
-            egui::CentralPanel::default().frame(main).show(ui, |ui| {
+            let middle = egui::CentralPanel::default().frame(main).show(ui, |ui| {
                 if self.build.open {
                     egui::Panel::bottom("build")
                         .frame(egui::Frame::new().inner_margin(4.0))
@@ -940,6 +1015,7 @@ impl eframe::App for App {
                     self.chat_view(ui);
                 }
             });
+            theme::glass_slab(ui.painter(), middle.response.rect.shrink(4.0), 20.0);
         }
 
         self.search_window(&ctx);
@@ -947,6 +1023,7 @@ impl eframe::App for App {
         self.usage_window(&ctx);
         self.new_project_window(&ctx);
         self.file_dialog_window(&ctx);
+        self.update_window(&ctx);
         self.guard_quit(&ctx);
         window::resize_edges(&ctx);
         if self.project.huge {

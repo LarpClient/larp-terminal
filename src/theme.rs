@@ -47,12 +47,88 @@ pub fn on_accent() -> Color32 {
 
 /// Tło "Grafit": jednolite, panele bez przezroczystości.
 pub fn solid() -> bool {
-    BACKGROUND.load(Ordering::Relaxed) == Background::Plain as u8
+    let now = BACKGROUND.load(Ordering::Relaxed);
+    now == Background::Plain as u8 || now == Background::Lucid as u8
+}
+
+/// Płynne szkło: panele są prawie przezroczyste, z jasnymi krawędziami.
+pub fn glass() -> bool {
+    BACKGROUND.load(Ordering::Relaxed) == Background::LiquidGlass as u8
+}
+
+/// Zarys zaokrąglonego prostokąta, punkt po punkcie.
+fn outline(rect: Rect, radius: f32) -> Vec<Pos2> {
+    let r = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
+    let corners = [
+        (Pos2::new(rect.right() - r, rect.top() + r), -90.0_f32),
+        (Pos2::new(rect.right() - r, rect.bottom() - r), 0.0),
+        (Pos2::new(rect.left() + r, rect.bottom() - r), 90.0),
+        (Pos2::new(rect.left() + r, rect.top() + r), 180.0),
+    ];
+    let mut points = Vec::new();
+    for (center, start) in corners {
+        for step in 0..=8 {
+            let angle = (start + step as f32 * 90.0 / 8.0).to_radians();
+            points.push(center + Vec2::new(angle.cos(), angle.sin()) * r);
+        }
+    }
+    // długie boki dzielimy, żeby światło na rancie mogło płynnie gasnąć
+    let mut fine = Vec::new();
+    for i in 0..points.len() {
+        let (a, b) = (points[i], points[(i + 1) % points.len()]);
+        let parts = ((a.distance(b) / 24.0).ceil() as usize).max(1);
+        for k in 0..parts {
+            fine.push(a + (b - a) * (k as f32 / parts as f32));
+        }
+    }
+    fine
+}
+
+/// Kafel z płynnego szkła: grubość przy brzegach, jasny rant od lewej góry i refleks.
+/// Rysuje tylko przy włączonym tle Liquid Glass, na wierzchu tego, co już jest.
+pub fn glass_slab(painter: &egui::Painter, rect: Rect, radius: f32) {
+    if !glass() || rect.width() < 8.0 || rect.height() < 8.0 {
+        return;
+    }
+    // grubość szkła: coraz słabsza poświata do środka
+    let depth = (rect.height() / 3.0).min(9.0) as usize;
+    for i in 1..=depth {
+        let fade = 1.0 - i as f32 / (depth as f32 + 1.0);
+        let light = Color32::from_white_alpha((30.0 * fade * fade) as u8);
+        let inner = rect.shrink(i as f32);
+        painter.rect_stroke(inner, (radius - i as f32).max(2.0), Stroke::new(1.0, light), egui::StrokeKind::Inside);
+    }
+    // rant: najjaśniejszy w lewym górnym rogu, drugi błysk w prawym dolnym
+    let points = outline(rect.shrink(0.7), radius);
+    for i in 0..points.len() {
+        let (a, b) = (points[i], points[(i + 1) % points.len()]);
+        let mid = a + (b - a) * 0.5;
+        let x = (mid.x - rect.left()) / rect.width();
+        let y = (mid.y - rect.top()) / rect.height();
+        let diagonal = (x + y) / 2.0;
+        let shine = (1.0 - diagonal * 2.2).max(0.0) + 0.7 * (diagonal * 2.4 - 1.4).max(0.0);
+        let alpha = (38.0 + 190.0 * shine.min(1.0)) as u8;
+        painter.line_segment([a, b], Stroke::new(1.3, Color32::from_white_alpha(alpha)));
+    }
+    // refleks na górnej części, jak odbite światło na kropli
+    let gloss = Rect::from_min_size(
+        rect.min + Vec2::new(radius * 0.6, 2.0),
+        Vec2::new(rect.width() - radius * 1.2, (rect.height() * 0.4).min(34.0)),
+    );
+    if gloss.width() > 4.0 {
+        let mut mesh = egui::epaint::Mesh::default();
+        for (pos, alpha) in [(gloss.left_top(), 26), (gloss.right_top(), 8), (gloss.right_bottom(), 0), (gloss.left_bottom(), 0)] {
+            mesh.colored_vertex(pos, Color32::from_white_alpha(alpha));
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        painter.add(egui::Shape::mesh(mesh));
+    }
 }
 
 /// Czy tło widać pod całym oknem.
 fn everywhere() -> bool {
-    !solid() && !TOP_ONLY.load(Ordering::Relaxed)
+    !solid() && (glass() || !TOP_ONLY.load(Ordering::Relaxed))
 }
 
 fn see_through(r: u8, g: u8, b: u8, a: u8) -> Color32 {
@@ -63,7 +139,7 @@ pub fn top_fill() -> Color32 {
     if solid() {
         PANEL
     } else {
-        see_through(8, 8, 18, 70)
+        if glass() { see_through(20, 20, 21, 24) } else { see_through(8, 8, 18, 70) }
     }
 }
 
@@ -71,7 +147,7 @@ pub fn panel_fill() -> Color32 {
     if !everywhere() {
         PANEL
     } else {
-        see_through(10, 10, 22, 125)
+        if glass() { see_through(22, 22, 23, 40) } else { see_through(10, 10, 22, 125) }
     }
 }
 
@@ -79,7 +155,7 @@ pub fn main_fill() -> Color32 {
     if !everywhere() {
         BG
     } else {
-        see_through(6, 7, 16, 130)
+        if glass() { see_through(14, 14, 15, 36) } else { see_through(6, 7, 16, 130) }
     }
 }
 
@@ -87,7 +163,7 @@ pub fn card_fill() -> Color32 {
     if solid() {
         SURFACE
     } else {
-        see_through(24, 22, 44, 180)
+        if glass() { see_through(60, 60, 64, 60) } else { see_through(24, 22, 44, 180) }
     }
 }
 
@@ -101,7 +177,9 @@ pub fn hover_fill() -> Color32 {
 
 /// Obwódka przycisków, kart i paneli.
 pub fn edge() -> Color32 {
-    if solid() {
+    if glass() {
+        Color32::from_white_alpha(52)
+    } else if solid() {
         BORDER
     } else {
         Color32::from_white_alpha(30)

@@ -1,5 +1,6 @@
 //! Jedna otwarta rozmowa: czat albo, dla pozostałych narzędzi, terminal.
 
+use crate::agents::Agent;
 use crate::talk::Talk;
 use crate::term::Terminal;
 use eframe::egui;
@@ -32,6 +33,22 @@ impl Session {
         match &self.body {
             Body::Talk(t) => t.busy(),
             Body::Term(t) => t.busy(),
+        }
+    }
+
+    /// Czy któryś model czeka na odpowiedź użytkownika.
+    pub fn asking(&self) -> bool {
+        match &self.body {
+            Body::Talk(t) => t.seats.iter().any(|s| !s.state.lock().unwrap().asks.is_empty()),
+            Body::Term(_) => false,
+        }
+    }
+
+    /// Czy to właśnie ta rozmowa (po numerze czatu albo sesji).
+    pub fn holds(&self, id: &str) -> bool {
+        match &self.body {
+            Body::Talk(t) => t.holds(id),
+            Body::Term(_) => false,
         }
     }
 
@@ -73,10 +90,13 @@ impl Session {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, agents: &[Agent]) {
         let focus = std::mem::take(&mut self.focus);
         match &mut self.body {
-            Body::Talk(t) => crate::talk_view::show(ui, t, &self.agent, focus),
+            Body::Talk(t) => {
+                crate::talk_view::show(ui, t, agents, focus);
+                self.agent.clone_from(&t.seats[0].agent);
+            }
             Body::Term(t) => {
                 t.focus_next |= focus;
                 t.ui(ui);

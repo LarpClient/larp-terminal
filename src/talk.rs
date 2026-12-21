@@ -2,7 +2,9 @@
 //! a my zbieramy z nich wiadomości, czynności i pytania o zgodę.
 
 use crate::settings;
+use crate::store::{self, Saved, SavedSeat};
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -11,18 +13,22 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Tryb zgód „pełny dostęp”: o nic nie pytają i mogą działać na całym komputerze.
+pub const FULL: &str = "full";
+
 /// Narzędzia, z którymi umiemy rozmawiać bez terminala.
 pub fn supports(agent: &str) -> bool {
-    matches!(agent, "Claude Code" | "Codex" | "OpenCode")
+    matches!(agent, "Claude Code" | "Codex" | "OpenCode" | "Antigravity")
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
 pub enum Outcome {
     Running,
     Done,
     Failed,
 }
 
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Tool {
     pub id: String,
     /// Krótko i po ludzku, np. „Czyta plik”.
@@ -35,8 +41,11 @@ pub struct Tool {
     pub outcome: Outcome,
 }
 
+#[derive(Serialize, Deserialize, Clone)]
 pub enum Item {
     User(String),
+    /// Kto odpowiada poniżej (gdy w rozmowie jest więcej niż jeden model).
+    Speaker { agent: String, name: String },
     Text(String),
     Thought(String),
     Tool(Tool),
@@ -68,12 +77,13 @@ pub struct State {
     /// Od kiedy trwa odpowiedź; `None`, gdy asystent czeka na nas.
     pub since: Option<Instant>,
     session: Option<String>,
-    /// Numer działającego procesu; wątki starszych nic już nie zmieniają.
+    /// Proces, którego odpowiedź teraz zbieramy; zdarzenia z pozostałych pomijamy.
     generation: u64,
+    /// Ile procesów już wystartowało (do nadawania numerów).
+    spawned: u64,
     /// Czy w tej odpowiedzi przyszły kawałki tekstu na żywo.
     streamed: HashSet<String>,
     message: String,
-    finished: bool,
     errors: VecDeque<String>,
 }
 
@@ -83,9 +93,7 @@ impl State {
     }
 
     fn end_turn(&mut self) {
-        if let Some(since) = self.since.take() {
-            self.finished = since.elapsed() > Duration::from_secs(8);
-        }
+        self.since = None;
         self.asks.clear();
         for item in &mut self.items {
             if let Item::Tool(t) = item
@@ -154,6 +162,11 @@ fn describe(name: &str, input: &Value) -> (String, String, Option<(String, Strin
         "task" | "agent" => ("Daje zadanie pomocnikowi", get(&["description", "prompt"])),
         "todowrite" | "update_plan" => ("Planuje", String::new()),
         "exitplanmode" => ("Pokazuje plan", get(&["plan"])),
+        // dodatki (MCP) mają długie, techniczne nazwy: pokazujemy sam koniec
+        other if other.starts_with("mcp__") => {
+            let short = name.rsplit("__").next().unwrap_or(name);
+            ("Używa dodatku", format!("{short}  {}", get(&["query", "url", "path", "description"])))
+        }
         _ => (name, get(&["description", "command", "query", "url", "path"])),
     };
     let old = get(&["old_string", "oldString"]);
@@ -373,6 +386,86 @@ fn opencode_event(s: &mut State, v: &Value) {
     }
 }
 
+/// Antigravity nazywa argumenty po swojemu; sprowadzamy je do wspólnych nazw.
+fn agy_tool(id: &str, info: &Value) -> Tool {
+    let p = &info["parameters"];
+    let get = |keys: &[&str]| keys.iter().find_map(|k| p[*k].as_str()).unwrap_or_default();
+    let name = match info["name"].as_str().unwrap_or_default() {
+        "run_command" => "shell",
+        "view_file" => "read",
+        "write_to_file" => "write",
+        "replace_file_content" | "multi_replace_file_content" => "edit",
+        "grep_search" | "find_by_name" | "list_dir" => "grep",
+        "search_web" => "websearch",
+        "read_url_content" => "webfetch",
+        other => other,
+    };
+    let input = json!({
+        "command": get(&["CommandLine"]),
+        "file_path": get(&["TargetFile", "AbsolutePath"]),
+        "old_string": get(&["TargetContent"]),
+        "new_string": get(&["ReplacementContent", "CodeContent"]),
+        "pattern": get(&["Query", "Pattern", "DirectoryPath"]),
+        "query": get(&["query", "Query"]),
+        "url": get(&["Url"]),
+    });
+    tool_from(id, name, &input)
+}
+
+fn agy_event(s: &mut State, v: &Value) {
+    match v["event"].as_str().unwrap_or_default() {
+        "init" => s.session = v["conversation_id"].as_str().map(String::from),
+        "step_update" => {
+            let step = &v["step_update"];
+            match step["step_type"].as_str().unwrap_or_default() {
+                "agent_response" => {
+                    if let Some(delta) = step["text_delta"].as_str() {
+                        s.append(false, delta);
+                    }
+                }
+                "tool" => {
+                    let id = format!("{}-{}", s.generation, step["step_index"]);
+                    let info = &step["tool_info"];
+                    let mut tool = agy_tool(&id, info);
+                    let error = info["error"]["message"].as_str();
+                    tool.output = clip(error.or(info["output"].as_str()).unwrap_or_default(), 6000);
+                    tool.outcome = match step["state"].as_str() {
+                        _ if error.is_some() => Outcome::Failed,
+                        Some("ERROR") => Outcome::Failed,
+                        Some("DONE") => Outcome::Done,
+                        _ => Outcome::Running,
+                    };
+                    s.put_tool(tool);
+                }
+                _ => {}
+            }
+        }
+        "result" => {
+            let r = &v["result"];
+            if let Some(id) = r["conversation_id"].as_str() {
+                s.session = Some(id.into());
+            }
+            let answered = s.items.iter().any(|i| matches!(i, Item::Text(_)));
+            if let Some(text) = r["response"].as_str().filter(|t| !t.trim().is_empty() && !answered) {
+                s.items.push(Item::Text(text.into()));
+            }
+            let denied: Vec<&str> =
+                r["denied_actions"].as_array().into_iter().flatten().filter_map(|d| d["display_name"].as_str()).collect();
+            if !denied.is_empty() {
+                s.note(format!(
+                    "Antigravity nie dostał zgody na: {}. Wybierz tryb „Sam zmienia pliki” albo „Pełny dostęp” i wyślij jeszcze raz.",
+                    denied.join(", ")
+                ));
+            }
+            if let Some(error) = r["error"].as_str().filter(|e| !e.is_empty()) {
+                s.note(format!("Antigravity: {error}"));
+            }
+            s.end_turn();
+        }
+        _ => {}
+    }
+}
+
 fn write_line(stdin: &Mutex<ChildStdin>, value: &Value) {
     let mut w = stdin.lock().unwrap();
     let _ = writeln!(w, "{value}");
@@ -391,6 +484,7 @@ fn hidden(mut cmd: Command) -> Command {
 struct Process {
     child: Child,
     stdin: Option<Arc<Mutex<ChildStdin>>>,
+    id: u64,
     /// Ustawienia, z którymi wystartował; po ich zmianie startujemy od nowa.
     setup: (Option<String>, Option<String>, String),
 }
@@ -407,109 +501,562 @@ impl Process {
     }
 }
 
-pub struct Talk {
-    pub state: Arc<Mutex<State>>,
-    agent: String,
+/// Jeden model w rozmowie: własna sesja, własny proces i własna bieżąca odpowiedź.
+pub struct Seat {
+    pub agent: String,
     exe: PathBuf,
-    cwd: PathBuf,
     pub model: Option<String>,
     pub effort: Option<String>,
-    /// Tryb zgód Claude'a: `manual`, `acceptEdits` albo `plan`.
-    pub permission: String,
-    /// Tekst w polu pod rozmową.
-    pub input: String,
+    /// Odpowiedź w trakcie; po skończeniu przenosimy ją do rozmowy.
+    pub state: Arc<Mutex<State>>,
     process: Option<Process>,
-    queue: VecDeque<String>,
+    /// Ile wpisów rozmowy ten model już zna.
+    seen: usize,
+    /// Rola w bieżącej pracy zespołu.
+    pub role: String,
 }
 
-impl Drop for Talk {
-    fn drop(&mut self) {
-        if let Some(p) = &mut self.process {
+impl Seat {
+    pub fn new(agent: &str, exe: &Path, model: Option<String>, effort: Option<String>) -> Self {
+        Self {
+            agent: agent.into(),
+            exe: exe.into(),
+            model,
+            effort,
+            state: Arc::default(),
+            process: None,
+            seen: 0,
+            role: String::new(),
+        }
+    }
+
+    pub fn name(&self) -> String {
+        crate::picker::pretty(&self.agent, self.model.as_deref()).0
+    }
+
+    pub fn working(&self) -> bool {
+        self.state.lock().unwrap().since.is_some()
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut p) = self.process.take() {
             p.kill();
         }
     }
 }
 
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Po tym znaczniku w wiadomości jest dopisek programu dla modelu, nie słowa użytkownika.
+const EXTRA: &str = "\n\n[Larp Terminal]";
+/// Słowo, którym lider zgłasza, że całość jest gotowa.
+const DONE: &str = "KONIEC";
+/// Ile razy lider może rozdać kolejne zadania, zanim przerwiemy (bezpiecznik na limit).
+const MAX_CYCLES: u32 = 4;
+
+fn says_done(text: &str) -> bool {
+    let last = text.trim_end().lines().next_back().unwrap_or_default();
+    last.trim_matches(|c: char| !c.is_alphanumeric()).ends_with(DONE)
+}
+
+/// Wyciąga z odpowiedzi lidera bloki „ZADANIE n: …” dla `count` osób.
+fn parse_tasks(text: &str, count: usize) -> Vec<Option<String>> {
+    let mut tasks: Vec<Option<String>> = vec![None; count];
+    let mut current = None;
+    for line in text.lines() {
+        let clean = line.trim_start_matches(|c: char| "*#-> ".contains(c));
+        if clean.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("ZADANIE ")) {
+            let rest = &clean[8..];
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            current = digits.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|i| *i < count);
+            if let Some(i) = current {
+                let body = rest[digits.len()..].trim_start_matches(|c: char| ":.-–—)* ".contains(c));
+                tasks[i] = Some(body.replace("**", ""));
+            }
+        } else if says_done(line) {
+            current = None;
+        } else if let Some(task) = current.and_then(|i| tasks[i].as_mut()) {
+            task.push('\n');
+            task.push_str(line);
+        }
+    }
+    tasks
+}
+
+/// Liderzy numerują zadania po swojemu, więc ważniejsze od numeru jest imię na początku zadania.
+/// Zadania bez imienia zostają przy swoim numerze, a jeśli jest zajęty, dostaje je ktoś wolny.
+fn assign(tasks: Vec<Option<String>>, names: &[String]) -> Vec<Option<String>> {
+    let mut out: Vec<Option<String>> = vec![None; names.len()];
+    let mut rest = Vec::new();
+    for (number, task) in tasks.into_iter().enumerate() {
+        let Some(task) = task else { continue };
+        let head: String = task.lines().next().unwrap_or_default().chars().take(60).collect::<String>().to_lowercase();
+        // najwcześniejsze imię, a przy remisie dłuższe („Claude Haiku 2” przed „Claude Haiku”)
+        let named = names
+            .iter()
+            .enumerate()
+            .filter_map(|(i, name)| head.find(&name.to_lowercase()).map(|at| (at, usize::MAX - name.len(), i)))
+            .min();
+        match named {
+            Some((_, _, i)) if out[i].is_none() => out[i] = Some(task),
+            _ => rest.push((number, task)),
+        }
+    }
+    for (number, task) in rest {
+        let free = |i: &usize| out.get(*i).is_some_and(Option::is_none);
+        if let Some(i) = Some(number).filter(free).or_else(|| (0..names.len()).find(free)) {
+            out[i] = Some(task);
+        }
+    }
+    out
+}
+
+/// Co inni powiedzieli i zrobili, odkąd ten model ostatnio odpowiadał.
+fn transcript(items: &[Item], skip: usize, from: usize) -> String {
+    let mut speaker = "Asystent".to_string();
+    let mut out = String::new();
+    for (i, item) in items.iter().enumerate() {
+        if let Item::Speaker { name, .. } = item {
+            speaker.clone_from(name);
+        }
+        if i < from || i == skip {
+            continue;
+        }
+        match item {
+            Item::User(t) => out.push_str(&format!("Użytkownik: {t}\n")),
+            Item::Text(t) if !t.trim().is_empty() => out.push_str(&format!("{speaker}: {t}\n")),
+            Item::Tool(t) => out.push_str(&format!("{speaker} ({}): {}\n", t.title, clip(&t.detail, 200))),
+            _ => {}
+        }
+    }
+    // najważniejszy jest koniec
+    let extra = out.chars().count().saturating_sub(16_000);
+    out.chars().skip(extra).collect()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Stage {
+    Idle,
+    /// Jeden model, zwykła rozmowa.
+    Solo,
+    /// Lider układa plan i rozdaje role.
+    Plan,
+    /// Wszyscy naraz robią swoje części.
+    Work,
+    /// Lider skleja i sprawdza całość.
+    Check,
+}
+
+/// Rozmowa: jeden model albo zespół, który planuje, pracuje jednocześnie i sprawdza.
+pub struct Talk {
+    /// Skończone wpisy rozmowy.
+    pub log: Vec<Item>,
+    cwd: PathBuf,
+    /// Nigdy nie jest puste. Pierwszy jest liderem zespołu.
+    pub seats: Vec<Seat>,
+    /// Tryb zgód: `manual`, `acceptEdits`, `plan` (te trzy dotyczą Claude'a) albo [`FULL`].
+    pub permission: String,
+    /// Tekst w polu pod rozmową.
+    pub input: String,
+    queue: VecDeque<String>,
+    pub stage: Stage,
+    /// Kto bierze udział w bieżącym etapie.
+    pub active: Vec<usize>,
+    /// Bieżące polecenie i jego miejsce w rozmowie.
+    prompt: (String, usize),
+    cycle: u32,
+    started: Option<Instant>,
+    finished: bool,
+    /// Pod tym numerem czat leży na dysku.
+    pub id: String,
+    pub title: String,
+    /// Czy coś tu napisano; samo oglądanie starej rozmowy nie tworzy jej kopii.
+    touched: bool,
+    saved_at: Instant,
+}
+
+impl Drop for Talk {
+    fn drop(&mut self) {
+        self.save();
+    }
+}
+
+/// Co wyszło z etapu od jednego modelu.
+struct Reply {
+    text: String,
+    failed: bool,
+}
+
 impl Talk {
-    pub fn new(agent: &str, exe: &Path, cwd: &Path) -> Self {
+    pub fn new(cwd: &Path, seat: Seat) -> Self {
         Self {
-            state: Arc::default(),
-            agent: agent.into(),
-            exe: exe.into(),
+            log: Vec::new(),
             cwd: cwd.into(),
-            model: None,
-            effort: None,
+            seats: vec![seat],
             permission: "manual".into(),
             input: String::new(),
-            process: None,
             queue: VecDeque::new(),
+            stage: Stage::Idle,
+            active: Vec::new(),
+            prompt: Default::default(),
+            cycle: 0,
+            started: None,
+            finished: false,
+            id: store::new_id(),
+            title: String::new(),
+            touched: false,
+            saved_at: Instant::now(),
         }
     }
 
     /// Wznowiona rozmowa: numer sesji i to, co już w niej padło.
     pub fn resume(&mut self, id: &str, history: Vec<Item>) {
-        let mut s = self.state.lock().unwrap();
-        s.session = Some(id.into());
-        s.items = history;
+        self.seats[0].state.lock().unwrap().session = Some(id.into());
+        self.seats[0].seen = history.len();
+        self.log = history;
+    }
+
+    /// Czat zapisany wcześniej na dysku; `seats` są już zbudowane w tej samej kolejności.
+    pub fn restore(cwd: &Path, saved: Saved, seats: Vec<Seat>) -> Option<Self> {
+        let mut seats = seats.into_iter();
+        let mut talk = Self::new(cwd, seats.next()?);
+        talk.seats.extend(seats);
+        for (seat, old) in talk.seats.iter_mut().zip(&saved.seats) {
+            seat.state.lock().unwrap().session.clone_from(&old.session);
+            seat.seen = old.seen.min(saved.log.len());
+        }
+        talk.id = saved.id;
+        talk.title = saved.title;
+        talk.log = saved.log;
+        Some(talk)
+    }
+
+    /// Czy to ta rozmowa: po numerze czatu albo sesji któregoś modelu.
+    pub fn holds(&self, id: &str) -> bool {
+        self.id == id || self.seats.iter().any(|s| s.state.lock().unwrap().session.as_deref() == Some(id))
+    }
+
+    #[cfg(test)]
+    pub fn touch(&mut self) {
+        self.touched = true;
+    }
+
+    fn save(&mut self) {
+        if !self.touched {
+            return;
+        }
+        let mut log = self.log.clone();
+        // to, co właśnie powstaje, też nie może przepaść
+        for &i in &self.active {
+            let name = self.label(i);
+            let items = self.seats[i].state.lock().unwrap().items.clone();
+            if !items.is_empty() {
+                log.push(Item::Speaker { agent: self.seats[i].agent.clone(), name });
+                log.extend(items);
+            }
+        }
+        if log.is_empty() {
+            return;
+        }
+        let seats = self
+            .seats
+            .iter()
+            .map(|s| SavedSeat {
+                agent: s.agent.clone(),
+                model: s.model.clone(),
+                effort: s.effort.clone(),
+                session: s.state.lock().unwrap().session.clone(),
+                seen: s.seen,
+            })
+            .collect();
+        let (root, id, title) = (self.cwd.to_string_lossy().into_owned(), self.id.clone(), self.title.clone());
+        store::save(&Saved { id, root, title, seats, log });
+        self.saved_at = Instant::now();
     }
 
     pub fn busy(&self) -> bool {
-        self.state.lock().unwrap().since.is_some()
+        self.stage != Stage::Idle
     }
 
     pub fn just_finished(&mut self) -> bool {
-        std::mem::take(&mut self.state.lock().unwrap().finished)
+        std::mem::take(&mut self.finished)
     }
 
     pub fn waiting(&self) -> usize {
         self.queue.len()
     }
 
-    /// Wysyła teraz, a w trakcie odpowiedzi ustawia w kolejce.
+    /// Zmienia model albo całe narzędzie na danym miejscu; rozmowa zostaje.
+    pub fn change(&mut self, index: usize, new: Seat) {
+        let Some(seat) = self.seats.get_mut(index) else { return };
+        if seat.agent == new.agent {
+            seat.model = new.model.clone();
+            seat.effort = new.effort.clone();
+        } else {
+            // nowe narzędzie dostanie przy pierwszej odpowiedzi całą dotychczasową rozmowę
+            *seat = new;
+        }
+    }
+
+    /// Wskazany model zaczyna planować i sprawdzać za cały zespół.
+    pub fn lead(&mut self, index: usize) {
+        if !self.busy() && index < self.seats.len() {
+            self.seats.swap(0, index);
+        }
+    }
+
+    pub fn remove(&mut self, index: usize) {
+        if !self.busy() && self.seats.len() > 1 && index < self.seats.len() {
+            self.seats.remove(index);
+        }
+    }
+
+    /// Wysyła teraz, a w trakcie pracy ustawia w kolejce.
     pub fn send(&mut self, ctx: &egui::Context, text: String) {
         self.queue.push_back(text);
         self.pump(ctx);
     }
 
+    /// Nazwa w zespole; dwa takie same modele dostają numerki.
+    pub fn label(&self, index: usize) -> String {
+        let name = self.seats[index].name();
+        if self.seats.iter().filter(|s| s.name() == name).count() < 2 {
+            return name;
+        }
+        let number = self.seats[..=index].iter().filter(|s| s.name() == name).count();
+        format!("{name} {number}")
+    }
+
+    /// Przenosi skończone odpowiedzi do rozmowy.
+    fn collect(&mut self) -> Vec<Reply> {
+        let start = self.log.len();
+        let team = self.seats.len() > 1;
+        let mut replies = Vec::new();
+        for index in std::mem::take(&mut self.active) {
+            let name = self.label(index);
+            let items = std::mem::take(&mut self.seats[index].state.lock().unwrap().items);
+            let last = self.log.iter().rev().find_map(|i| match i {
+                Item::Speaker { name, .. } => Some(name.as_str()),
+                _ => None,
+            });
+            // podpis, gdy mówi ktoś inny niż dotąd
+            let changed = last.is_some_and(|l| l != name) || (last.is_none() && self.seats[index].seen == 0 && start > 1);
+            if (team || changed) && !items.is_empty() {
+                self.log.push(Item::Speaker { agent: self.seats[index].agent.clone(), name });
+            }
+            let text = items.iter().filter_map(|i| if let Item::Text(t) = i { Some(t.as_str()) } else { None });
+            replies.push(Reply {
+                text: text.collect::<Vec<_>>().join("\n"),
+                failed: matches!(items.last(), Some(Item::Note(_))),
+            });
+            self.log.extend(items);
+            // od tego miejsca są wpisy, których inni z tego etapu jeszcze nie widzieli
+            self.seats[index].seen = start;
+        }
+        replies
+    }
+
+    /// Posuwa pracę dalej, gdy wszyscy z bieżącego etapu skończyli.
     pub fn pump(&mut self, ctx: &egui::Context) {
-        if self.busy() {
+        if self.stage != Stage::Idle {
+            if self.active.iter().any(|i| self.seats[*i].working()) {
+                if self.saved_at.elapsed() > Duration::from_secs(10) {
+                    self.save();
+                }
+                return;
+            }
+            let replies = self.collect();
+            let stage = std::mem::replace(&mut self.stage, Stage::Idle);
+            // nowa wiadomość od użytkownika ma pierwszeństwo przed dalszymi etapami
+            if self.queue.is_empty() {
+                self.advance(ctx, stage, &replies);
+            }
+            if self.stage == Stage::Idle {
+                self.finished = self.started.take().is_some_and(|t| t.elapsed() > Duration::from_secs(8));
+            }
+            self.save();
+            ctx.request_repaint();
+        }
+        if self.stage != Stage::Idle {
             return;
         }
         let Some(text) = self.queue.pop_front() else { return };
+        self.prompt = (text.clone(), self.log.len());
+        if self.title.is_empty() {
+            self.title = text.lines().next().unwrap_or_default().chars().take(60).collect();
+        }
+        self.log.push(Item::User(text));
+        self.touched = true;
+        self.cycle = 1;
+        self.started = Some(Instant::now());
+        for seat in &mut self.seats {
+            seat.role.clear();
+        }
+        if self.seats.len() == 1 {
+            self.stage = Stage::Solo;
+            self.start(ctx, 0, "");
+        } else {
+            self.stage = Stage::Plan;
+            let order = self.plan_order();
+            self.start(ctx, 0, &order);
+        }
+        self.save();
+    }
+
+    fn names(&self) -> Vec<String> {
+        (0..self.seats.len()).map(|i| self.label(i)).collect()
+    }
+
+    fn team_list(&self, me: usize) -> String {
+        (0..self.seats.len())
+            .map(|i| format!("{}. {}{}", i + 1, self.label(i), if i == me { " (Ty)" } else { "" }))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn plan_order(&self) -> String {
+        format!(
+            " Jesteś liderem zespołu {n} AI pracujących w jednym folderze projektu. Zespół: {team}. Teraz tylko \
+             zaplanuj: niczego jeszcze nie zmieniaj i nie uruchamiaj poleceń (możesz przeczytać pliki). Opisz krótko wspólny plan: \
+             jak części się łączą, nazwy plików i to, na czym wszyscy muszą polegać. Potem przydziel każdemu \
+             osobną rolę (np. wygląd, logika, treści, testy) i osobne pliki, żeby wszyscy mogli pracować \
+             jednocześnie bez wchodzenia sobie w drogę. Zakończ {n} blokami, każdy od nowej linii: \
+             „ZADANIE 1: imię — rola — co zrobić i w których plikach”, „ZADANIE 2: …” i tak dalej. Numer i imię \
+             muszą być takie jak na liście zespołu. Siebie też uwzględnij.",
+            n = self.seats.len(),
+            team = self.team_list(0),
+        )
+    }
+
+    fn check_order(&self) -> String {
+        format!(
+            " Jesteś liderem zespołu: {}. Wszyscy skończyli swoje części. Sprawdź całość: czy części do siebie \
+             pasują, czy działają i czy zadanie jest zrobione. Drobne rzeczy popraw sam. Jeśli wszystko gotowe, \
+             napisz krótkie podsumowanie i zakończ osobną linią ze słowem {DONE}. Jeśli potrzeba jeszcze pracy \
+             zespołu, podaj nowy podział liniami „ZADANIE n: …”.",
+            self.team_list(0)
+        )
+    }
+
+    fn advance(&mut self, ctx: &egui::Context, stage: Stage, replies: &[Reply]) {
+        let Some(first) = replies.first() else { return };
+        match stage {
+            Stage::Plan if !first.failed && first.text.trim().is_empty() => {
+                let text = "Lider nie ułożył planu. Ustaw inny model jako lidera (menu pod jego nazwą) i wyślij jeszcze raz.";
+                self.log.push(Item::Note(text.into()));
+            }
+            Stage::Plan if !first.failed && self.seats.len() > 1 => {
+                let tasks = assign(parse_tasks(&first.text, self.seats.len()), &self.names());
+                self.work(ctx, tasks);
+            }
+            Stage::Work => {
+                self.stage = Stage::Check;
+                let order = self.check_order();
+                self.start(ctx, 0, &order);
+            }
+            Stage::Check if !first.failed && !says_done(&first.text) => {
+                let tasks = assign(parse_tasks(&first.text, self.seats.len()), &self.names());
+                if tasks.iter().all(Option::is_none) {
+                    return;
+                }
+                if self.cycle >= MAX_CYCLES {
+                    self.log.push(Item::Note("Zatrzymuję zespół po czterech podejściach. Napisz, jeśli mają robić dalej.".into()));
+                    return;
+                }
+                self.cycle += 1;
+                self.work(ctx, tasks);
+            }
+            _ => {}
+        }
+    }
+
+    /// Wszyscy z zadaniem ruszają jednocześnie.
+    fn work(&mut self, ctx: &egui::Context, tasks: Vec<Option<String>>) {
+        let none = tasks.iter().all(Option::is_none);
+        let mut orders = Vec::new();
+        for (i, task) in tasks.into_iter().enumerate().take(self.seats.len()) {
+            let task = match task {
+                Some(task) => task,
+                None if none => format!("część numer {} z planu lidera", i + 1),
+                None => continue,
+            };
+            self.seats[i].role = task.lines().next().unwrap_or_default().chars().take(90).collect();
+            orders.push((
+                i,
+                format!(
+                    " Pracujesz w zespole: {}. Wszyscy pracują teraz JEDNOCZEŚNIE w tym samym folderze. Zrób \
+                     tylko swoje zadanie: {}\nNie zmieniaj plików przydzielonych innym; mogą jeszcze nie istnieć, \
+                     trzymaj się ustaleń z planu. Na koniec napisz krótko, co zrobiłeś.",
+                    self.team_list(i),
+                    task.trim()
+                ),
+            ));
+        }
+        self.stage = Stage::Work;
+        for (i, order) in orders {
+            self.start(ctx, i, &order);
+        }
+    }
+
+    /// Uruchamia odpowiedź jednego modelu: polecenie użytkownika, jego rola i to, czego nie widział.
+    fn start(&mut self, ctx: &egui::Context, index: usize, order: &str) {
+        let missed = transcript(&self.log, self.prompt.1, self.seats[index].seen);
+        let mut extra = order.to_string();
+        if !missed.trim().is_empty() {
+            extra.push_str(&format!("\nCo działo się w tej rozmowie przed Tobą:\n{missed}"));
+        }
+        let message =
+            if extra.is_empty() { self.prompt.0.clone() } else { format!("{}{EXTRA}{extra}", self.prompt.0) };
         {
-            let mut s = self.state.lock().unwrap();
-            s.items.push(Item::User(text.clone()));
+            let mut s = self.seats[index].state.lock().unwrap();
+            s.items.clear();
             s.since = Some(Instant::now());
             s.streamed.clear();
         }
-        if let Err(e) = self.deliver(ctx, &text) {
-            let mut s = self.state.lock().unwrap();
-            s.note(format!("Nie udało się uruchomić {}: {e}", self.agent));
+        self.active.push(index);
+        if let Err(e) = self.deliver(ctx, index, &message) {
+            let mut s = self.seats[index].state.lock().unwrap();
+            s.note(format!("Nie udało się uruchomić {}: {e}", self.seats[index].agent));
             s.end_turn();
         }
+        ctx.request_repaint();
     }
 
     pub fn stop(&mut self) {
         self.queue.clear();
-        let mut s = self.state.lock().unwrap();
-        s.generation += 1;
-        if s.since.is_some() {
-            s.note("Zatrzymane.");
+        for &i in &self.active {
+            let seat = &mut self.seats[i];
+            let working = seat.working();
+            {
+                let mut s = seat.state.lock().unwrap();
+                s.generation = 0;
+                s.end_turn();
+            }
+            if working {
+                seat.stop();
+            }
         }
-        s.end_turn();
-        s.finished = false;
-        drop(s);
-        if let Some(mut p) = self.process.take() {
-            p.kill();
+        self.collect();
+        if self.stage != Stage::Idle {
+            self.log.push(Item::Note("Zatrzymane.".into()));
         }
+        self.stage = Stage::Idle;
+        self.started = None;
+        self.save();
     }
 
     /// Odpowiedź na pytanie o zgodę.
     pub fn answer(&mut self, id: &str, allow: bool) {
-        let mut s = self.state.lock().unwrap();
-        let Some(i) = s.asks.iter().position(|a| a.id == id) else { return };
-        let ask = s.asks.remove(i);
-        drop(s);
+        let found = self.seats.iter().find_map(|seat| {
+            let mut s = seat.state.lock().unwrap();
+            let i = s.asks.iter().position(|a| a.id == id)?;
+            Some((s.asks.remove(i), seat.process.as_ref()?.stdin.clone()?))
+        });
+        let Some((ask, stdin)) = found else { return };
         let response = if allow {
             let mut input = ask.input;
             if !ask.questions.is_empty() {
@@ -527,29 +1074,28 @@ impl Talk {
         } else {
             json!({ "behavior": "deny", "message": "Użytkownik się nie zgodził." })
         };
-        if let Some(stdin) = self.process.as_ref().and_then(|p| p.stdin.as_ref()) {
-            let reply = json!({ "type": "control_response",
-                "response": { "subtype": "success", "request_id": ask.id, "response": response } });
-            write_line(stdin, &reply);
-        }
+        let reply = json!({ "type": "control_response",
+            "response": { "subtype": "success", "request_id": ask.id, "response": response } });
+        write_line(&stdin, &reply);
     }
 
-    fn command(&self, text: &str) -> Command {
-        let session = self.state.lock().unwrap().session.clone();
+    fn command(&self, seat: &Seat, text: &str) -> Command {
+        let session = &seat.state.lock().unwrap().session.clone();
         let mut args: Vec<String> = Vec::new();
         let mut add = |list: &[&str]| args.extend(list.iter().map(|s| s.to_string()));
-        match self.agent.as_str() {
+        match seat.agent.as_str() {
             "Claude Code" => {
                 add(&["-p", "--verbose", "--include-partial-messages"]);
                 add(&["--input-format", "stream-json", "--output-format", "stream-json"]);
-                add(&["--permission-prompt-tool", "stdio", "--permission-mode", &self.permission]);
-                if let Some(id) = &session {
+                let mode = if self.permission == FULL { "bypassPermissions" } else { &self.permission };
+                add(&["--permission-prompt-tool", "stdio", "--permission-mode", mode]);
+                if let Some(id) = session {
                     add(&["--resume", id]);
                 }
-                if let Some(m) = &self.model {
+                if let Some(m) = &seat.model {
                     add(&["--model", m]);
                 }
-                if let Some(e) = &self.effort {
+                if let Some(e) = &seat.effort {
                     add(&["--effort", e]);
                 }
             }
@@ -558,32 +1104,59 @@ impl Talk {
                 if session.is_some() {
                     add(&["resume"]);
                 }
-                // Codex w tym trybie nie pyta o zgodę: zmienia pliki tylko w projekcie
-                add(&["--json", "--skip-git-repo-check", "-c", "sandbox_mode=\"workspace-write\""]);
-                if let Some(m) = &self.model {
+                add(&["--json", "--skip-git-repo-check"]);
+                if self.permission == FULL {
+                    add(&["--dangerously-bypass-approvals-and-sandbox"]);
+                } else {
+                    // Codex w tym trybie nie pyta o zgodę: zmienia pliki tylko w projekcie
+                    add(&["-c", "sandbox_mode=\"workspace-write\""]);
+                }
+                if let Some(m) = &seat.model {
                     add(&["--model", m]);
                 }
-                if let Some(e) = &self.effort {
+                if let Some(e) = &seat.effort {
                     add(&["-c", &format!("model_reasoning_effort={e}")]);
                 }
-                if let Some(id) = &session {
+                if let Some(id) = session {
                     add(&[id]);
                 }
                 add(&["-"]);
             }
-            _ => {
-                add(&["run", "--format", "json", "--thinking"]);
-                if let Some(id) = &session {
-                    add(&["--session", id]);
+            "Antigravity" => {
+                add(&["--print=", "--input-format", "stream-json", "--output-format", "stream-json"]);
+                if let Some(id) = session {
+                    add(&["--conversation", id]);
                 }
-                if let Some(m) = &self.model {
+                if let Some(m) = &seat.model {
                     add(&["--model", m]);
                 }
-                add(&["--", text]);
+                // w tym trybie nie ma jak zapytać o zgodę: czego nie wolno, to odrzuca
+                match self.permission.as_str() {
+                    FULL => add(&["--dangerously-skip-permissions"]),
+                    "acceptEdits" => add(&["--mode", "accept-edits"]),
+                    "plan" => add(&["--mode", "plan"]),
+                    _ => {}
+                }
+            }
+            _ => {
+                add(&["run", "--format", "json", "--thinking"]);
+                if self.permission == FULL {
+                    add(&["--auto"]);
+                }
+                if let Some(id) = session {
+                    add(&["--session", id]);
+                }
+                if let Some(m) = &seat.model {
+                    add(&["--model", m]);
+                }
+                // Windows ogranicza długość wiersza poleceń
+                add(&["--", &clip(text, 24_000)]);
             }
         }
-        let mut cmd = hidden(Command::new(&self.exe));
+        let mut cmd = hidden(Command::new(&seat.exe));
         cmd.args(args).current_dir(&self.cwd);
+        // OpenCode bierze folder projektu ze zmiennej PWD, nie z folderu roboczego
+        cmd.env("PWD", &self.cwd);
         // Gdy aplikację odpalono z innej sesji AI, jej zmienne mylą nowe narzędzie.
         for (key, _) in std::env::vars() {
             if key == "CLAUDECODE" || key.starts_with("CLAUDE_CODE_") || key.starts_with("CLAUDE_AGENT_") {
@@ -593,34 +1166,46 @@ impl Talk {
         cmd
     }
 
-    fn deliver(&mut self, ctx: &egui::Context, text: &str) -> std::io::Result<()> {
-        let claude = self.agent == "Claude Code";
+    fn deliver(&mut self, ctx: &egui::Context, index: usize, text: &str) -> std::io::Result<()> {
+        let agent = self.seats[index].agent.clone();
+        let claude = agent == "Claude Code";
         let message = json!({ "type": "user",
             "message": { "role": "user", "content": [{ "type": "text", "text": text }] } });
-        let setup = (self.model.clone(), self.effort.clone(), self.permission.clone());
+        let seat = &mut self.seats[index];
+        let shared = seat.state.clone();
+        let setup = (seat.model.clone(), seat.effort.clone(), self.permission.clone());
         // Claude czeka na kolejne wiadomości, więc ten sam proces obsługuje całą rozmowę
         if claude
-            && let Some(p) = &mut self.process
+            && let Some(p) = &mut seat.process
             && p.setup == setup
             && matches!(p.child.try_wait(), Ok(None))
             && let Some(stdin) = &p.stdin
         {
+            shared.lock().unwrap().generation = p.id;
             write_line(stdin, &message);
             return Ok(());
         }
-        if let Some(mut old) = self.process.take() {
-            self.state.lock().unwrap().generation += 1;
-            old.kill();
-        }
+        seat.stop();
+        let generation = {
+            let mut s = shared.lock().unwrap();
+            s.spawned += 1;
+            s.generation = s.spawned;
+            s.errors.clear();
+            s.generation
+        };
 
-        let mut cmd = self.command(text);
-        let input = if self.agent == "OpenCode" { Stdio::null() } else { Stdio::piped() };
+        let mut cmd = self.command(&self.seats[index], text);
+        let input = if agent == "OpenCode" { Stdio::null() } else { Stdio::piped() };
         let mut child = cmd.stdin(input).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
         let stdin = child.stdin.take().map(|s| Arc::new(Mutex::new(s)));
         let stdin = match (claude, stdin) {
             (true, Some(pipe)) => {
                 write_line(&pipe, &message);
                 Some(pipe)
+            }
+            (false, Some(pipe)) if agent == "Antigravity" => {
+                write_line(&pipe, &json!({ "event": "user", "message": { "content": text } }));
+                None
             }
             (false, Some(pipe)) => {
                 // Codex dostaje polecenie na wejściu i koniec danych
@@ -629,15 +1214,9 @@ impl Talk {
             }
             _ => None,
         };
-        let generation = {
-            let mut s = self.state.lock().unwrap();
-            s.generation += 1;
-            s.errors.clear();
-            s.generation
-        };
         let stderr = child.stderr.take();
         let errors = stderr.map(|pipe| {
-            let state = self.state.clone();
+            let state = shared.clone();
             std::thread::spawn(move || {
                 for line in BufReader::new(pipe).lines().map_while(Result::ok) {
                     let mut s = state.lock().unwrap();
@@ -651,18 +1230,16 @@ impl Talk {
             })
         });
         let stdout = child.stdout.take();
-        let state = self.state.clone();
-        let agent = self.agent.clone();
         let pipe = stdin.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             if let Some(out) = stdout {
-                read_events(out, &state, generation, &agent, pipe.as_deref(), &ctx);
+                read_events(out, &shared, generation, &agent, pipe.as_deref(), &ctx);
             }
             if let Some(thread) = errors {
                 let _ = thread.join();
             }
-            let mut s = state.lock().unwrap();
+            let mut s = shared.lock().unwrap();
             if s.generation == generation && s.since.is_some() {
                 // OpenCode kończy odpowiedź zamknięciem programu; u reszty to znak błędu
                 let answered = matches!(s.items.last(), Some(Item::Text(_) | Item::Tool(_) | Item::Note(_)));
@@ -676,7 +1253,7 @@ impl Talk {
             drop(s);
             ctx.request_repaint();
         });
-        self.process = Some(Process { child, stdin, setup });
+        self.seats[index].process = Some(Process { child, stdin, id: generation, setup });
         Ok(())
     }
 }
@@ -693,11 +1270,12 @@ fn read_events(
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
         let mut s = state.lock().unwrap();
         if s.generation != generation {
-            return;
+            continue;
         }
         match (agent, stdin) {
             ("Claude Code", Some(pipe)) => claude_event(&mut s, &v, pipe),
             ("Codex", _) => codex_event(&mut s, &v),
+            ("Antigravity", _) => agy_event(&mut s, &v),
             _ => opencode_event(&mut s, &v),
         }
         drop(s);
@@ -705,28 +1283,66 @@ fn read_events(
     }
 }
 
-/// Wcześniejsza rozmowa z pliku na dysku, żeby po wznowieniu było widać, o czym była.
-pub fn history(agent: &str, path: &Path) -> Vec<Item> {
-    let Ok(file) = std::fs::File::open(path) else { return Vec::new() };
+/// Wcześniejsza rozmowa z dysku, żeby po wznowieniu było widać, o czym była.
+pub fn history(agent: &str, path: &Path, id: &str) -> Vec<Item> {
     let mut s = State::default();
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-        if agent == "Codex" {
-            codex_line(&mut s, &v);
-        } else {
-            claude_line(&mut s, &v);
-        }
-        if s.items.len() > 600 {
-            s.items.drain(..200);
+    if agent == "OpenCode" {
+        opencode_history(&mut s, path, id);
+    } else if let Ok(file) = std::fs::File::open(path) {
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            if agent == "Codex" {
+                codex_line(&mut s, &v);
+            } else {
+                claude_line(&mut s, &v);
+            }
+            if s.items.len() > 600 {
+                s.items.drain(..200);
+            }
         }
     }
     s.end_turn();
     s.items
 }
 
+/// OpenCode trzyma rozmowy w swojej bazie, nie w plikach.
+fn opencode_history(s: &mut State, database: &Path, id: &str) {
+    use rusqlite::{Connection, OpenFlags};
+    let Ok(db) = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY) else { return };
+    let Ok(mut query) = db.prepare("select type, data from session_message where session_id = ?1 order by seq") else {
+        return;
+    };
+    let Ok(rows) = query.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else { return };
+    for (kind, data) in rows.flatten() {
+        let Ok(v) = serde_json::from_str::<Value>(&data) else { continue };
+        if kind == "user" {
+            said(s, v["text"].as_str().unwrap_or_default());
+            continue;
+        }
+        for part in v["content"].as_array().into_iter().flatten() {
+            match part["type"].as_str() {
+                Some("text") if !part["text"].as_str().unwrap_or_default().is_empty() => {
+                    s.items.push(Item::Text(part["text"].as_str().unwrap_or_default().into()));
+                }
+                Some("tool") => {
+                    let state = &part["state"];
+                    let name = part["name"].as_str().unwrap_or_default();
+                    let mut tool = tool_from(part["id"].as_str().unwrap_or_default(), name, &state["input"]);
+                    tool.output = clip(&text_of(&state["content"]), 6000);
+                    if state["status"] == "error" {
+                        tool.outcome = Outcome::Failed;
+                    }
+                    s.put_tool(tool);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Wpisy techniczne (`<...>`) to nie są słowa użytkownika.
 fn said(s: &mut State, text: &str) {
-    let text = text.trim();
+    let text = text.split(EXTRA).next().unwrap_or(text).trim();
     if !text.is_empty() && !text.starts_with('<') {
         s.items.push(Item::User(clip(text, 6000)));
     }
@@ -805,6 +1421,14 @@ mod tests {
     }
 
     #[test]
+    fn notices_when_a_model_says_done() {
+        assert!(says_done("Gotowe.\n\nKONIEC"));
+        assert!(says_done("ok\n**KONIEC**\n"));
+        assert!(!says_done("To nie KONIEC pracy, poprawiam dalej."));
+        assert!(!says_done("Gotowe."));
+    }
+
+    #[test]
     fn reads_codex_events() {
         let s = run(
             &[
@@ -823,6 +1447,26 @@ mod tests {
     }
 
     #[test]
+    fn reads_antigravity_events() {
+        let s = run(
+            &[
+                r#"{"event":"init","conversation_id":"c1","init":{}}"#,
+                r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo hi"}}}}"#,
+                r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"tool","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo hi"},"output":"hi"}}}"#,
+                r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Go"}}"#,
+                r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"towe"}}"#,
+                r#"{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"Gotowe"}}"#,
+            ],
+            agy_event,
+        );
+        assert_eq!(s.session.as_deref(), Some("c1"));
+        assert_eq!(s.items.len(), 2);
+        assert!(matches!(&s.items[0], Item::Tool(t) if t.detail == "echo hi" && t.output == "hi"));
+        assert!(matches!(&s.items[1], Item::Text(t) if t == "Gotowe"));
+        assert!(s.since.is_none());
+    }
+
+    #[test]
     fn reads_opencode_events() {
         let s = run(
             &[
@@ -836,47 +1480,114 @@ mod tests {
         assert!(matches!(&s.items[1], Item::Text(t) if t == "Done."));
     }
 
-    /// Prawdziwa rozmowa przez czat z darmowym i tanim modelem (wymaga zalogowanych narzędzi).
+    fn wait(talk: &mut Talk, ctx: &egui::Context) -> String {
+        let start = Instant::now();
+        loop {
+            talk.pump(ctx);
+            if !talk.busy() || start.elapsed() > Duration::from_secs(400) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        talk.log
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                Item::Text(t) | Item::Note(t) => Some(t.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    fn deny_all(talk: &mut Talk) {
+        let asks: Vec<(String, String)> = talk
+            .seats
+            .iter()
+            .flat_map(|s| s.state.lock().unwrap().asks.iter().map(|a| (a.id.clone(), a.detail.clone())).collect::<Vec<_>>())
+            .collect();
+        for (id, detail) in asks {
+            println!("prośba o zgodę (odmawiam): {detail}");
+            talk.answer(&id, false);
+        }
+    }
+
+    #[test]
+    fn reads_tasks_from_the_leader() {
+        let tasks = parse_tasks("Plan.\n**ZADANIE 1:** wygląd — style.css\n## Zadanie 2: logika\n w app.js\nZADANIE 7: nikt\nKONIEC", 2);
+        assert_eq!(tasks[0].as_deref(), Some("wygląd — style.css"));
+        assert_eq!(tasks[1].as_deref(), Some("logika\n w app.js"));
+        assert!(says_done("Gotowe.\n\n**KONIEC**"));
+        assert!(!says_done("To nie KONIEC pracy, poprawiam."));
+    }
+
+    #[test]
+    fn gives_each_task_to_the_named_model() {
+        let names: Vec<String> = ["Deepseek", "Claude Haiku", "GPT", "Flint"].map(String::from).to_vec();
+        let tasks = ["Flint — treści", "GPT — wygląd", "Claude Haiku — logika", "Deepseek (ja) — rdzeń"];
+        let out = assign(tasks.map(|t| Some(t.to_string())).to_vec(), &names);
+        assert_eq!(out[0].as_deref(), Some("Deepseek (ja) — rdzeń"));
+        assert_eq!(out[1].as_deref(), Some("Claude Haiku — logika"));
+        assert_eq!(out[2].as_deref(), Some("GPT — wygląd"));
+        assert_eq!(out[3].as_deref(), Some("Flint — treści"));
+        // bez imion zostają przy numerach
+        let out = assign(vec![Some("wygląd".into()), None, Some("testy".into()), None], &names);
+        assert_eq!((out[0].as_deref(), out[2].as_deref()), (Some("wygląd"), Some("testy")));
+    }
+
+    /// Prawdziwy zespół na tanich modelach (wymaga zalogowanych narzędzi), potem zmiana
+    /// narzędzia w tym samym czacie.
     #[test]
     #[ignore]
     fn talks_to_installed_assistants() {
         let ctx = egui::Context::default();
         let dir = std::env::temp_dir().join(format!("larp-talk-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        for a in crate::agents::detect(&ctx) {
-            if !supports(a.name) {
-                continue;
+        let agents = crate::agents::detect(&ctx);
+        let seat = |name: &str, model: Option<&str>| {
+            let a = agents.iter().find(|a| a.name == name).unwrap();
+            Seat::new(a.name, &a.exe, model.map(String::from), None)
+        };
+        let claude = || seat("Claude Code", Some("haiku"));
+        let open = || seat("OpenCode", Some("opencode/deepseek-v4.1-flash-free"));
+
+        let mut talk = Talk::new(&dir, claude());
+        talk.permission = "acceptEdits".into();
+        talk.seats.push(open());
+        talk.send(&ctx, "Make a tiny web page: index.html with a button and style.css that makes it blue.".into());
+        let mut together = 0;
+        let start = Instant::now();
+        while talk.busy() && start.elapsed() < Duration::from_secs(240) {
+            talk.pump(&ctx);
+            deny_all(&mut talk);
+            together = together.max(talk.seats.iter().filter(|s| s.working()).count());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        for item in &talk.log {
+            match item {
+                Item::Speaker { name, .. } => println!("== {name}"),
+                Item::Tool(t) => println!("   {} {}", t.title, t.detail),
+                Item::Note(t) => println!("   ! {t}"),
+                Item::Text(t) => println!("   {}", clip(t, 700)),
+                _ => {}
             }
-            let mut talk = Talk::new(a.name, &a.exe, &dir);
-            talk.model = match a.name {
-                "Claude Code" => Some("haiku".into()),
-                "OpenCode" => Some("opencode/deepseek-v4.1-flash-free".into()),
-                _ => None,
-            };
-            for (turn, prompt) in ["Remember the word banana. Reply with: ok", "Which word? Reply with that word only."]
-                .into_iter()
-                .enumerate()
-            {
-                talk.send(&ctx, prompt.into());
-                let start = Instant::now();
-                while talk.busy() && start.elapsed() < Duration::from_secs(90) {
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-                let s = talk.state.lock().unwrap();
-                let answer: String = s
-                    .items
-                    .iter()
-                    .rev()
-                    .find_map(|i| match i {
-                        Item::Text(t) | Item::Note(t) => Some(t.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                println!("{} tura {}: {answer:?}", a.name, turn + 1);
-                if turn == 1 {
-                    assert!(answer.to_lowercase().contains("banana"), "{}: {answer}", a.name);
-                }
+        }
+        for seat in &talk.seats {
+            let s = seat.state.lock().unwrap();
+            if s.since.is_some() {
+                println!("jeszcze pracuje {}: {} wpisów, {:?}", seat.name(), s.items.len(), s.errors);
             }
+        }
+        println!("naraz pracowało: {together}, etap skończony: {}", !talk.busy());
+        assert_eq!(together, 2);
+        assert!(dir.join("index.html").exists() && dir.join("style.css").exists());
+
+        talk.remove(1);
+        for (label, new) in [("Codex", seat("Codex", None)), ("OpenCode", open())] {
+            talk.change(0, new);
+            talk.send(&ctx, "Which two files did the team create? Reply with the names only.".into());
+            let answer = wait(&mut talk, &ctx);
+            println!("po zmianie na {label}: {answer:?}");
+            assert!(answer.contains("index.html") && answer.contains("style.css"), "{label}: {answer}");
         }
         let _ = std::fs::remove_dir_all(dir);
     }

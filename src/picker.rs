@@ -1,7 +1,7 @@
 //! Lista modeli w stylu Antigravity: płaskie wiersze, poziom myślenia w wysuwanym menu,
 //! niedostępne niżej, a na dole zużycie i limit.
 
-use crate::agents::{self, Agent};
+use crate::agents::Agent;
 use crate::topbar::{draw, Icon};
 use crate::{fx, theme, App};
 use eframe::egui::{
@@ -245,7 +245,8 @@ impl App {
                 }
                 // długa lista (OpenCode): kilka na wierzchu, reszta w wysuwanym menu
                 let mut shown: Vec<&String> = models.iter().filter(|m| a.selected.as_ref() == Some(m)).collect();
-                for m in models.iter().filter(|m| m.ends_with("-free")) {
+                // najpierw darmowe, a gdy ich nie ma, po prostu pierwsze z listy
+                for m in models.iter().filter(|m| m.ends_with("-free")).chain(&models) {
                     if shown.len() < 3 && !shown.contains(&m) {
                         shown.push(m);
                     }
@@ -318,7 +319,7 @@ impl App {
         });
 
         separator(ui);
-        let entry = Row { icon: Some((Icon::Chart, theme::MUTED)), name: "Zobacz zużycie", arrow: true, ..Default::default() };
+        let entry = Row { icon: Some((Icon::Chart, theme::MUTED)), name: "Konta, limity i zużycie", arrow: true, ..Default::default() };
         let mut usage = row(ui, entry).clicked();
 
         // limit wybranego narzędzia, jeśli je znamy
@@ -354,14 +355,7 @@ impl App {
             close = true;
         }
         if rescan {
-            let old = std::mem::replace(&mut self.agents, agents::detect(ui.ctx()));
-            for a in &mut self.agents {
-                if let Some(before) = old.iter().find(|b| b.name == a.name) {
-                    a.selected = before.selected.clone();
-                    a.effort = before.effort.clone();
-                }
-            }
-            self.pick = self.pick.min(self.agents.len().saturating_sub(1));
+            self.rescan(ui.ctx());
         }
         if usage {
             self.show_usage = true;
@@ -374,12 +368,12 @@ impl App {
         }
         if install {
             egui::Popup::close_all(ui.ctx());
-            self.type_agy_install(ui.ctx());
+            self.install(ui.ctx(), "Antigravity");
         }
         if let Some(i) = login {
-            // narzędzie samo poprosi o zalogowanie po uruchomieniu
             egui::Popup::close_all(ui.ctx());
-            self.start(ui.ctx(), i);
+            let name = self.agents[i].name;
+            self.log_in(ui.ctx(), name);
         }
     }
 }

@@ -6,13 +6,15 @@ use crate::settings::{Animation, Background, ACCENTS};
 use crate::{theme, App};
 use eframe::egui::{self, Align2, Color32, FontId, RichText, Sense, Stroke, StrokeKind, Vec2};
 
-const TILES: [Background; 7] = [
+const TILES: [Background; 9] = [
     Background::Stars,
     Background::Aurora,
     Background::Sunset,
     Background::Ocean,
     Background::Forest,
     Background::Plain,
+    Background::Lucid,
+    Background::LiquidGlass,
     Background::Image,
 ];
 
@@ -105,6 +107,7 @@ impl App {
                         fx::toggle(ui, &mut self.show_nav, "Lista rozmów");
                         fx::toggle(ui, &mut self.show_side, "Panel plików");
                         fx::toggle(ui, &mut self.settings.show_media, "Pasek muzyki");
+                        fx::toggle(ui, &mut self.settings.check_updates, "Sprawdzaj aktualizacje");
                     });
                     section(ui, "ASYSTENCI", |ui| {
                         fx::toggle(ui, &mut self.settings.follow, "Otwieraj zmienione pliki same");
@@ -174,10 +177,17 @@ impl App {
         if kind == Background::Stars {
             ui.add(egui::Slider::new(&mut self.settings.star_density, 0.2..=2.5).show_value(false).text("ile gwiazd"));
         }
-        if background::animated(kind) {
+        if background::animated(kind) && kind != Background::LiquidGlass {
             ui.add(egui::Slider::new(&mut self.settings.speed, 0.2..=3.0).show_value(false).text("jak szybko się rusza"));
         }
-        if kind != Background::Plain {
+        if kind == Background::Lucid {
+            ui.add(egui::Slider::new(&mut self.settings.see_through, 0.05..=0.6).show_value(false).text("jak bardzo prześwituje"));
+            ui.label(RichText::new("Przez okno widać pulpit i inne programy.").color(theme::MUTED));
+        } else if kind == Background::LiquidGlass {
+            ui.add(egui::Slider::new(&mut self.settings.see_through, 0.05..=0.6).show_value(false).text("jak bardzo prześwituje"));
+            ui.add(egui::Slider::new(&mut self.settings.speed, 0.2..=3.0).show_value(false).text("jak szybko płynie światło"));
+            ui.label(RichText::new("Widać pulpit za oknem, a panele i przyciski są ze szkła.").color(theme::MUTED));
+        } else if kind != Background::Plain {
             fx::toggle(ui, &mut self.settings.top_only, "Tło tylko na górnym pasku");
         } else {
             ui.label(RichText::new("Spokojne, jednolite tło bez ruchu.").color(theme::MUTED));

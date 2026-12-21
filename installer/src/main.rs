@@ -21,6 +21,8 @@ enum Step {
 
 struct Setup {
     uninstall: bool,
+    /// Aktualizacja uruchomiona z programu: instaluje od razu i odpala nową wersję.
+    update: bool,
     dir: PathBuf,
     desktop: bool,
     step: Step,
@@ -49,8 +51,17 @@ impl Setup {
     fn start(&mut self, ctx: &egui::Context) {
         let (send, receive) = channel();
         let (dir, desktop, uninstall, ctx) = (self.dir.clone(), self.desktop, self.uninstall, ctx.clone());
+        let tries = if self.update { 40 } else { 1 };
         std::thread::spawn(move || {
-            let result = if uninstall { install::uninstall(&dir) } else { install::install(&dir, desktop) };
+            let mut result = if uninstall { install::uninstall(&dir) } else { install::install(&dir, desktop) };
+            // przy aktualizacji stary program może się jeszcze zamykać
+            for _ in 1..tries {
+                if result.is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(750));
+                result = install::install(&dir, desktop);
+            }
             let _ = send.send(result);
             ctx.request_repaint();
         });
@@ -90,6 +101,16 @@ impl eframe::App for Setup {
                     Ok(()) => Step::Done,
                     Err(e) => Step::Failed(e),
                 };
+            }
+        }
+        if self.update {
+            if matches!(self.step, Step::Ready) {
+                self.start(ui.ctx());
+            } else if matches!(self.step, Step::Done) {
+                let exe = self.dir.join(install::APP_EXE);
+                let _ = std::process::Command::new(exe).current_dir(&self.dir).spawn();
+                self.update = false;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
         let frame = egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(36, 16));
@@ -158,6 +179,7 @@ impl eframe::App for Setup {
 
 fn main() -> eframe::Result {
     let uninstall = std::env::args().any(|a| a == "--uninstall");
+    let update = std::env::args().any(|a| a == "--update");
     // odinstalowywacz działa na folderze, w którym sam leży
     let dir = uninstall
         .then(|| std::env::current_exe().ok()?.parent().map(PathBuf::from))
@@ -186,7 +208,7 @@ fn main() -> eframe::Result {
             let size = [icon_data.width as usize, icon_data.height as usize];
             let image = egui::ColorImage::from_rgba_unmultiplied(size, &icon_data.rgba);
             let icon = cc.egui_ctx.load_texture("icon", image, egui::TextureOptions::LINEAR);
-            Ok(Box::new(Setup { uninstall, dir, desktop: true, step: Step::Ready, icon }))
+            Ok(Box::new(Setup { uninstall, update, dir, desktop: !update, step: Step::Ready, icon }))
         }),
     )
 }

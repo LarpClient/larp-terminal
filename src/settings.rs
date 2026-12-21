@@ -14,6 +14,10 @@ pub enum Background {
     Forest,
     Plain,
     Image,
+    /// Ciemne, przez całe okno widać pulpit i inne programy.
+    Lucid,
+    /// Płynne szkło: rozmyty pulpit za oknem i blask na krawędziach.
+    LiquidGlass,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
@@ -33,6 +37,14 @@ pub const ACCENTS: [(&str, [u8; 3]); 6] = [
     ("Pomarańczowy", [255, 150, 70]),
     ("Biały", [215, 218, 228]),
 ];
+
+/// Dodatkowy model, który pracuje w projekcie razem z wybranym.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct Member {
+    pub agent: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
@@ -56,6 +68,14 @@ pub struct Settings {
     pub last_agent: String,
     /// Tryb zgód Claude'a w czacie (patrz `talk_view::PERMISSIONS`).
     pub permission: String,
+    /// Czy pytać GitHuba o nowe wersje.
+    pub check_updates: bool,
+    /// Projekty zwinięte na liście rozmów.
+    pub collapsed: std::collections::BTreeSet<String>,
+    /// Ile prześwituje przy tle Lucid, 0..1.
+    pub see_through: f32,
+    /// Folder projektu -> dodatkowe modele w każdym czacie tego projektu.
+    pub teams: std::collections::BTreeMap<String, Vec<Member>>,
     /// Numer wyglądu; starsze ustawienia dostają raz nowy, czarny.
     #[serde(default)]
     pub look: u8,
@@ -80,6 +100,10 @@ impl Default for Settings {
             zoom: 1.0,
             last_agent: String::new(),
             permission: "manual".into(),
+            check_updates: true,
+            collapsed: Default::default(),
+            see_through: 0.22,
+            teams: Default::default(),
             look: 1,
             commands: Default::default(),
         }

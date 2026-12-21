@@ -212,6 +212,9 @@ impl Scanner {
         }
 
         opencode(&mut report);
+        if let Some(limits) = agy_limits() {
+            report.limits.insert("Antigravity", limits);
+        }
 
         if let Some(limits) = claude_limits() {
             report.limits.insert("Claude Code", limits);
@@ -357,6 +360,64 @@ fn opencode(report: &mut Report) {
     }
 }
 
+/// Czas w zapisie `2026-12-26T10:13:00Z` jako uniksowy.
+fn unix_time(text: &str) -> Option<u64> {
+    let mut parts = text.split(['-', 'T', ':', 'Z', '.']).map(str::parse::<i64>);
+    let mut next = || parts.next()?.ok();
+    let (year, month, day, hour, minute, second) = (next()?, next()?, next()?, next()?, next()?, next()?);
+    // dni od 1970-01-01 (algorytm Howarda Hinnanta)
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let of_era = year - era * 400;
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+    u64::try_from(days * 86_400 + hour * 3600 + minute * 60 + second).ok()
+}
+
+/// Linijki `agy usage`: grupa modeli, okno, ile zostało, kiedy się odnowi (rozdzielone tabulatorami).
+fn parse_agy_usage(text: &str) -> Vec<Limit> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t').map(str::trim);
+            let (group, window, left, resets) = (fields.next()?, fields.next()?, fields.next()?, fields.next());
+            let left: f32 = left.strip_suffix('%')?.parse().ok()?;
+            let window = if window.starts_with("Weekly") {
+                "tydzień"
+            } else if window.starts_with("Daily") {
+                "dzień"
+            } else {
+                window.trim_end_matches(" Limit Remaining")
+            };
+            Some(Limit {
+                label: format!("{} · {window}", group.trim_end_matches(" Models")),
+                used: 100.0 - left,
+                resets: resets.and_then(unix_time).unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+/// Pytamy `agy usage` najwyżej co 5 minut: nie zużywa limitu, ale program jest duży.
+fn agy_limits() -> Option<Vec<Limit>> {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, Vec<Limit>)>> = std::sync::Mutex::new(None);
+    if cfg!(test) {
+        return None;
+    }
+    let mut last = LAST.lock().unwrap();
+    if last.as_ref().is_none_or(|(at, _)| at.elapsed() > std::time::Duration::from_secs(300)) {
+        let mut cmd = std::process::Command::new(crate::agents::find_agy()?);
+        cmd.arg("usage");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let limits = cmd.output().ok().map(|o| parse_agy_usage(&String::from_utf8_lossy(&o.stdout)));
+        *last = Some((std::time::Instant::now(), limits.unwrap_or_default()));
+    }
+    last.as_ref().map(|(_, l)| l.clone()).filter(|l| !l.is_empty())
+}
+
 fn claude_limits() -> Option<Vec<Limit>> {
     let text = std::fs::read_to_string(settings::file("limits")).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
@@ -376,6 +437,15 @@ fn claude_limits() -> Option<Vec<Limit>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_antigravity_usage() {
+        let limits = parse_agy_usage("Gemini Models\tWeekly Limit Remaining\t25%\t2026-12-26T10:13:00Z\nbzdura");
+        assert_eq!(limits.len(), 1);
+        assert!(limits[0].used == 75.0 && limits[0].label == "Gemini · tydzień");
+        assert_eq!(unix_time("1970-01-02T00:00:01Z"), Some(86_401));
+        assert_eq!(unix_time("2026-01-01T00:00:00Z"), Some(1_767_225_600));
+    }
 
     /// Dopisane linie liczą się raz, a niedokończona czeka na resztę.
     #[test]

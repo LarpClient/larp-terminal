@@ -1,7 +1,8 @@
 //! Rozmowy: lista po lewej, ekran nowej rozmowy z wyborem modelu i widok rozmowy.
 
 use crate::past::PastChat;
-use crate::session::Body;
+use crate::session::{Body, Session};
+use crate::settings::Member;
 use crate::topbar::{draw, Icon};
 use crate::usage::short;
 use crate::{fx, limits, name_of, theme, App, PROMPTS};
@@ -60,6 +61,29 @@ fn new_chat_button(ui: &mut egui::Ui, selected: bool) -> Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Nagłówek grupy na liście: nazwa projektu i strzałka zwijania.
+fn group_heading(ui: &mut egui::Ui, name: &str, folded: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
+    let ink = if response.hovered() { theme::TEXT } else { theme::MUTED };
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let text = painter.text(
+        rect.left_center() + Vec2::new(10.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        name,
+        FontId::proportional(12.5),
+        ink,
+    );
+    let c = Pos2::new(text.right() + 12.0, rect.center().y);
+    let line = Stroke::new(1.4, ink);
+    let points = if folded {
+        [c + Vec2::new(-2.0, -4.0), c + Vec2::new(2.0, 0.0), c + Vec2::new(-2.0, 4.0)]
+    } else {
+        [c + Vec2::new(-4.0, -2.0), c + Vec2::new(0.0, 2.0), c + Vec2::new(4.0, -2.0)]
+    };
+    painter.add(egui::Shape::line(points.to_vec(), line));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Podpowiedź na ekranie startowym: kolorowa ikonka i zdanie.
 fn suggestion(ui: &mut egui::Ui, icon: Icon, color: Color32, text: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
@@ -114,32 +138,19 @@ fn send_button(ui: &mut egui::Ui, ready: bool) -> Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Enter")
 }
 
-fn model_label(model: Option<&String>) -> String {
-    model.map_or_else(|| "domyślny".into(), |m| m.rsplit('/').next().unwrap_or(m).to_string())
+fn first_member(session: &Session) -> Option<Member> {
+    let Body::Talk(talk) = &session.body else { return None };
+    talk.seats.first().map(|s| Member { agent: s.agent.clone(), model: s.model.clone(), effort: s.effort.clone() })
 }
 
-/// Wiersz modelu na liście wyboru, z ptaszkiem przy zaznaczonym.
-fn model_row(ui: &mut egui::Ui, text: &str, chosen: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 27.0), Sense::click());
-    let painter = ui.painter();
-    if response.hovered() || chosen {
-        let alpha = if chosen { 24 } else { 14 };
-        painter.rect_filled(rect, 7.0, Color32::from_white_alpha(alpha));
-    }
-    painter.text(
-        rect.left_center() + Vec2::new(30.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        text,
-        FontId::proportional(13.5),
-        theme::TEXT,
-    );
-    if chosen {
-        let c = rect.right_center() - Vec2::new(16.0, 0.0);
-        let ink = Stroke::new(1.8, theme::TEXT);
-        painter.line_segment([c + Vec2::new(-5.0, 0.0), c + Vec2::new(-1.5, 3.5)], ink);
-        painter.line_segment([c + Vec2::new(-1.5, 3.5), c + Vec2::new(5.0, -4.0)], ink);
-    }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+/// Modele poza pierwszym, czyli to, co zapamiętujemy dla projektu.
+fn members(session: &Session) -> Vec<Member> {
+    let Body::Talk(talk) = &session.body else { return Vec::new() };
+    talk.seats
+        .iter()
+        .skip(1)
+        .map(|s| Member { agent: s.agent.clone(), model: s.model.clone(), effort: s.effort.clone() })
+        .collect()
 }
 
 impl App {
@@ -155,7 +166,7 @@ impl App {
         if item(ui, Some((Icon::Grid, muted)), "Wszystkie naraz", "", self.overview).clicked() {
             self.overview = !self.overview;
         }
-        if item(ui, Some((Icon::Chart, muted)), "Zużycie i limity", "", self.show_usage).clicked() {
+        if item(ui, Some((Icon::Chart, muted)), "Konta i limity", "", self.show_usage).clicked() {
             self.show_usage = !self.show_usage;
         }
         if item(ui, Some((Icon::Folder, muted)), "Pliki projektu", "", self.show_side).clicked() {
@@ -163,27 +174,50 @@ impl App {
         }
 
         let height = (ui.available_height() - 38.0).max(60.0);
+        // grupy: projekty z otwartych kart, potem ostatnio używane
+        let mut roots = self.tabs.clone();
+        for root in &self.recent {
+            if !roots.contains(root) {
+                roots.push(root.clone());
+            }
+        }
+        let past = self.past.for_projects(&roots);
         let mut open: Option<(PathBuf, usize)> = None;
         let mut close = None;
         let mut resume = None;
+        let mut fold = None;
         egui::ScrollArea::vertical().id_salt("chats").max_height(height).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            let groups = std::iter::once((&self.project.root, &mut self.terminals, true))
-                .chain(self.parked.iter_mut().map(|p| (&p.project.root, &mut p.terminals, false)));
-            let mut heading = false;
-            for (root, terminals, current) in groups {
-                for (i, t) in terminals.iter_mut().enumerate() {
-                    if !heading {
-                        ui.add_space(10.0);
-                        theme::heading(ui, "Otwarte");
-                        heading = true;
-                    }
+            for (root, mut past) in roots.iter().zip(past) {
+                let current = *root == self.project.root;
+                let terminals = if current {
+                    Some(&mut self.terminals)
+                } else {
+                    self.parked.iter_mut().find(|p| p.project.root == *root).map(|p| &mut p.terminals)
+                };
+                let count = terminals.as_ref().map_or(0, |t| t.len());
+                // otwarte rozmowy są na górze grupy, nie powtarzamy ich niżej
+                if let Some(list) = &terminals {
+                    past.retain(|c| !list.iter().any(|t| t.holds(&c.id)));
+                }
+                if count == 0 && past.is_empty() {
+                    continue;
+                }
+                let key = root.to_string_lossy().into_owned();
+                let folded = self.settings.collapsed.contains(&key);
+                ui.add_space(10.0);
+                if group_heading(ui, &name_of(root), folded).on_hover_text(&key).clicked() {
+                    fold = Some(key.clone());
+                }
+                if folded {
+                    continue;
+                }
+                for (i, t) in terminals.into_iter().flatten().enumerate() {
                     // znaczek tylko przy rozmowie, która właśnie pracuje
                     let dot = t.busy().then_some((Icon::Spark, theme::CHANGED));
                     let selected = current && !self.home && !self.overview && i == self.active_term;
-                    let side = if current { String::new() } else { name_of(root) };
                     let label = t.topic.clone().unwrap_or_else(|| t.title.clone());
-                    let row = item(ui, dot, &label, &side, selected).on_hover_text(&t.title);
+                    let row = item(ui, dot, &label, "", selected).on_hover_text(&t.title);
                     row.context_menu(|ui| {
                         if ui.button("Zamknij rozmowę").clicked() {
                             close = Some((root.clone(), i));
@@ -196,19 +230,20 @@ impl App {
                         open = Some((root.clone(), i));
                     }
                 }
-            }
-
-            let past = self.past.for_project(&self.project.root);
-            if !past.is_empty() {
-                ui.add_space(10.0);
-                theme::heading(ui, "Wcześniej");
-                for chat in past {
+                // długie grupy pokazują kilka ostatnich
+                let all = egui::Id::NULL.with(("wszystkie", &key));
+                let shown = if ui.data(|d| d.get_temp(all).unwrap_or(false)) { past.len() } else { 6 };
+                let hidden = past.len().saturating_sub(shown);
+                for chat in past.into_iter().take(shown) {
                     if item(ui, None, &chat.title, &age(&chat), false)
                         .on_hover_text(format!("{} · kliknij, żeby wznowić\n{}", chat.agent, chat.title))
                         .clicked()
                     {
-                        resume = Some(chat);
+                        resume = Some((root.clone(), chat));
                     }
+                }
+                if hidden > 0 && item(ui, None, &format!("Pokaż jeszcze {hidden}"), "", false).clicked() {
+                    ui.data_mut(|d| d.insert_temp(all, true));
                 }
             }
         });
@@ -216,6 +251,12 @@ impl App {
             self.show_settings = !self.show_settings;
         }
 
+        if let Some(key) = fold {
+            if !self.settings.collapsed.remove(&key) {
+                self.settings.collapsed.insert(key);
+            }
+            self.settings.save();
+        }
         if let Some((root, i)) = close {
             if root == self.project.root {
                 if i < self.terminals.len() {
@@ -239,12 +280,22 @@ impl App {
                 t.focus();
             }
         }
-        if let Some(chat) = resume {
+        if let Some((root, chat)) = resume {
+            // rozmowa należy do swojego projektu, więc najpierw na niego przechodzimy
+            self.open_folder(ui.ctx(), root);
             self.resume(ui.ctx(), &chat);
         }
     }
 
     fn resume(&mut self, ctx: &egui::Context, chat: &PastChat) {
+        // już otwarta: przełączamy na nią zamiast otwierać kopię
+        if let Some(i) = self.terminals.iter().position(|t| t.holds(&chat.id)) {
+            self.active_term = i;
+            self.home = false;
+            self.overview = false;
+            self.terminals[i].focus();
+            return;
+        }
         let Some(index) = self.agents.iter().position(|a| a.name == chat.agent) else { return };
         self.launch(ctx, index, Some(chat.title.clone()), None, Some(chat));
     }
@@ -255,7 +306,9 @@ impl App {
         let width = (ui.available_width() - 40.0).min(760.0);
         let area = ui.available_rect_before_wrap();
         let left = area.center().x - width / 2.0;
-        let composer_height = 172.0;
+        // wysokość z poprzedniej klatki: rośnie, gdy przyciski modeli się zawijają
+        let size_id = egui::Id::NULL.with("composer-height");
+        let composer_height = ui.data(|d| d.get_temp::<f32>(size_id)).unwrap_or(188.0);
         let composer = Rect::from_min_size(
             Pos2::new(left, area.bottom() - composer_height - 4.0),
             Vec2::new(width, composer_height),
@@ -293,11 +346,16 @@ impl App {
             .stroke((1.0, theme::edge()))
             .corner_radius(22.0)
             .inner_margin(egui::Margin::same(6));
-        outer.show(&mut bottom, |ui| {
+        let shown = outer.show(&mut bottom, |ui| {
             ui.set_width(width - 14.0);
             ui.horizontal(|ui| {
                 ui.add_space(4.0);
-                flat_button(ui, Icon::Monitor, theme::MUTED, "Ten komputer");
+                if flat_button(ui, Icon::Monitor, theme::MUTED, "Ten komputer")
+                    .on_hover_text("Otwórz folder projektu w Eksploratorze")
+                    .clicked()
+                {
+                    let _ = std::process::Command::new("explorer.exe").arg(&self.project.root).spawn();
+                }
                 let project = format!("{}  ▾", name_of(&self.project.root));
                 if flat_button(ui, Icon::Folder, theme::MUTED, &project).on_hover_text("Otwórz inny projekt").clicked() {
                     self.pick_folder(ui.ctx());
@@ -308,7 +366,7 @@ impl App {
                 .stroke((1.0, theme::edge()))
                 .corner_radius(17.0)
                 .inner_margin(egui::Margin::symmetric(12, 10));
-            inner.show(ui, |ui| {
+            let field = inner.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 // Enter wysyła, Shift+Enter to nowa linia
                 let id = egui::Id::NULL.with("composer");
@@ -331,24 +389,73 @@ impl App {
                     }
                 });
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     self.model_button(ui);
+                    self.team_chips(ui);
+                });
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    if crate::talk::supports(self.agents[self.pick].name) {
+                        crate::talk_view::permission_menu(ui, &mut self.settings.permission);
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         send |= send_button(ui, !self.composer.trim().is_empty()).clicked();
+                        crate::voice::mic_button(ui, id, &mut self.composer);
                         let used =
                             self.usage.report.lock().unwrap().for_project(&self.project.root, self.agents[self.pick].name);
-                        if used.main() > 0 {
+                        // licznik tylko wtedy, gdy się zmieści
+                        if used.main() > 0 && ui.available_width() > 170.0 {
                             let text = format!("{} tokenów w projekcie", short(used.main()));
                             ui.label(RichText::new(text).size(11.5).color(theme::MUTED));
                         }
                     });
                 });
             });
+            theme::glass_slab(ui.painter(), field.response.rect, 18.0);
         });
+        theme::glass_slab(bottom.painter(), shown.response.rect, 24.0);
+        let needed = shown.response.rect.height();
+        if (needed - composer_height).abs() > 0.5 {
+            ui.data_mut(|d| d.insert_temp(size_id, needed));
+            ui.ctx().request_repaint();
+        }
 
         if send && !self.composer.trim().is_empty() {
             let prompt = std::mem::take(&mut self.composer).trim().to_string();
             self.send_new(ui.ctx(), prompt);
+        }
+    }
+
+    /// Kto jeszcze pracuje w tym projekcie, i przycisk dodawania.
+    fn team_chips(&mut self, ui: &mut egui::Ui) {
+        if !crate::talk::supports(self.agents[self.pick].name) {
+            return;
+        }
+        let mut team = self.team();
+        let mut changed = false;
+        let mut remove = None;
+        for (i, m) in team.iter().enumerate() {
+            let name = crate::picker::pretty(&m.agent, m.model.as_deref()).0;
+            let mut label = egui::text::LayoutJob::default();
+            let font = FontId::proportional(13.5);
+            label.append("●", 0.0, egui::TextFormat::simple(font.clone(), theme::brand(&m.agent)));
+            label.append(&format!("{name}  ×"), 7.0, egui::TextFormat::simple(font, theme::TEXT));
+            if fx::button(ui, label).on_hover_text("Usuń z projektu").clicked() {
+                remove = Some(i);
+            }
+        }
+        if let Some(i) = remove {
+            team.remove(i);
+            changed = true;
+        }
+        let button = fx::button(ui, "+ Dodaj AI").on_hover_text("Zespół: dzielą się rolami i pracują jednocześnie");
+        if let Some((index, model)) = crate::talk_view::model_menu(&button, &self.agents, &mut self.model_filter) {
+            let a = &self.agents[index];
+            team.push(Member { agent: a.name.into(), model, effort: None });
+            changed = true;
+        }
+        if changed {
+            self.set_team(team);
         }
     }
 
@@ -363,7 +470,6 @@ impl App {
     pub fn chat_view(&mut self, ui: &mut egui::Ui) {
         self.active_term = self.active_term.min(self.terminals.len().saturating_sub(1));
         let report = self.usage.report.lock().unwrap().clone();
-        let mut switch = None;
         let mut close = false;
         let Some(terminal) = self.terminals.get_mut(self.active_term) else { return };
         let agent = terminal.agent.clone();
@@ -373,57 +479,47 @@ impl App {
             ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 close = fx::button(ui, "Zamknij").clicked();
-                if let Some(index) = self.agents.iter().position(|a| a.name == agent) {
-                    let a = &self.agents[index];
-                    let models = a.models.lock().unwrap().clone();
-                    if !models.is_empty() {
-                        let button = fx::button(ui, format!("Model: {}  ▾", model_label(a.selected.as_ref())));
-                        egui::Popup::menu(&button).show(|ui| {
-                            ui.set_width(300.0);
-                            let live = crate::talk::supports(&agent);
-                            theme::heading(ui, if live { "PRZEŁĄCZ W TEJ ROZMOWIE" } else { "NOWA ROZMOWA Z MODELEM" });
-                            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                                for m in &models {
-                                    if model_row(ui, m, a.selected.as_ref() == Some(m)).clicked() {
-                                        switch = Some((index, m.clone(), live));
-                                        ui.close();
-                                    }
-                                }
-                            });
-                        });
-                    }
-                }
             });
         });
-        if matches!(agent.as_str(), "Claude Code" | "Codex") {
+        if matches!(agent.as_str(), "Claude Code" | "Codex" | "Antigravity") {
             limits(ui, &report, &agent);
         }
         ui.add_space(4.0);
-        if let Some((index, model, live)) = switch {
-            self.agents[index].selected = Some(model.clone());
-            if live {
-                if let Some(t) = self.terminals.get_mut(self.active_term)
-                    && let Body::Talk(talk) = &mut t.body
-                {
-                    // od następnej wiadomości, rozmowa zostaje ta sama
-                    talk.model = Some(model);
-                }
-            } else {
-                self.start(ui.ctx(), index);
-            }
-            return;
-        }
         if close {
             self.terminals.remove(self.active_term);
             self.active_term = self.active_term.saturating_sub(1);
             self.home = self.terminals.is_empty();
             return;
         }
+        let mut team = None;
+        let mut leader = None;
         if let Some(t) = self.terminals.get_mut(self.active_term) {
-            t.ui(ui);
+            let first = first_member(t);
+            let before = members(t);
+            t.ui(ui, &self.agents);
             if let Body::Talk(talk) = &t.body {
                 self.settings.permission.clone_from(&talk.permission);
             }
+            // skład zmieniony w czacie zostaje w projekcie
+            let after = members(t);
+            if after != before {
+                team = Some(after);
+            }
+            let now = first_member(t);
+            if now != first {
+                leader = now;
+            }
+        }
+        if let Some(m) = leader
+            && let Some(i) = self.agents.iter().position(|a| a.name == m.agent)
+        {
+            self.pick = i;
+            self.agents[i].selected = m.model;
+            self.agents[i].effort = m.effort;
+            self.settings.last_agent = m.agent;
+        }
+        if let Some(team) = team {
+            self.set_team(team);
         }
     }
 

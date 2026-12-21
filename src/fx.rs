@@ -128,6 +128,7 @@ pub fn styled(ui: &mut egui::Ui, text: WidgetText, look: Look, animation: Animat
         }
     }
 
+    theme::glass_slab(&painter, body, theme::radius() + 3.0);
     painter.galley_with_override_text_color(
         body.center() - galley.size() / 2.0,
         galley,

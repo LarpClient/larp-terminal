@@ -200,7 +200,7 @@ impl App {
             if header.on_hover_text("Przejdź do tego projektu").clicked() {
                 open = Some(root);
             }
-            terminal.ui(&mut child);
+            terminal.ui(&mut child, &self.agents);
         }
         if let Some(root) = open {
             self.open_folder(ui.ctx(), root);

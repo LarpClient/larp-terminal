@@ -1,0 +1,12 @@
+# Rozpoznawanie mowy (whisper.cpp): kod pod typowe procesory, nie tylko pod ten.
+# Potrzebny jest też libclang (LLVM) i zmienna LIBCLANG_PATH wskazująca jego folder.
+# Do zbudowania potrzebny jest CMake (jest w Visual Studio Build Tools): ustaw zmienną CMAKE albo dodaj go do PATH.
+[env]
+GGML_NATIVE = "OFF"
+GGML_AVX2 = "ON"
+GGML_FMA = "ON"
+GGML_F16C = "ON"
+GGML_OPENMP = "OFF"
+# Bez tego CMake buduje silnik mowy bez optymalizacji i rozpoznawanie trwa prawie minutę.
+CMAKE_C_FLAGS_RELEASE = "/O2 /Ob2 /DNDEBUG"
+CMAKE_CXX_FLAGS_RELEASE = "/O2 /Ob2 /DNDEBUG"
