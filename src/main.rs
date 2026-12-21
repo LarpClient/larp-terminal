@@ -26,6 +26,7 @@ mod talk_view;
 mod term;
 mod theme;
 mod topbar;
+mod tray;
 mod update;
 mod usage;
 mod voice;
@@ -125,6 +126,10 @@ pub struct App {
     opacity: u8,
     /// Czy już mrugnęliśmy, że któryś asystent czeka na zgodę.
     asked: bool,
+    /// Okno schowane do ikonki przy zegarku.
+    hidden: bool,
+    /// Czy powiedzieliśmy już, gdzie ono znika.
+    told_about_tray: bool,
 }
 
 fn state_file(ext: &str) -> PathBuf {
@@ -215,9 +220,12 @@ impl App {
             past: past::Past::start(&cc.egui_ctx),
             opacity: 255,
             asked: false,
+            hidden: false,
+            told_about_tray: false,
         };
         app.pick = app.agents.iter().position(|a| a.name == app.settings.last_agent).unwrap_or(0);
         app.apply_look(&cc.egui_ctx);
+        tray::start(&cc.egui_ctx);
         if app.settings.check_updates {
             update::start(&cc.egui_ctx);
         }
@@ -789,18 +797,54 @@ impl App {
         }
     }
 
-    /// Zamknięcie nie może po cichu zgubić zmian ani przerwać pracy asystentów.
-    fn guard_quit(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_allowed {
-            let dirty = self.docs.iter().any(Document::dirty)
-                || self.parked.iter().any(|p| p.docs.iter().any(Document::dirty));
-            let mut working = self.terminals.iter().any(Session::busy);
-            working |= self.parked.iter().any(|p| p.terminals.iter().any(Session::busy));
-            if dirty || working {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.asking_to_quit = true;
-            }
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.hidden = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Koniec programu na żądanie; gdy coś trwa albo czeka na zapis, najpierw pytamy.
+    fn quit(&mut self, ctx: &egui::Context) {
+        if self.unfinished() {
+            self.show_window(ctx);
+            self.asking_to_quit = true;
+        } else {
+            self.quit_allowed = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
+
+    /// Ikonka przy zegarku i krzyżyk okna. Działa także wtedy, gdy okno jest schowane.
+    fn window_life(&mut self, ctx: &egui::Context) {
+        if tray::take_show() {
+            self.show_window(ctx);
+        }
+        if tray::take_quit() {
+            self.quit(ctx);
+        }
+        if !ctx.input(|i| i.viewport().close_requested()) || self.quit_allowed {
+            return;
+        }
+        if self.settings.close_to_tray && tray::ready() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden = true;
+            if !self.told_about_tray {
+                self.told_about_tray = true;
+                tray::notify(
+                    "Larp Terminal działa w tle",
+                    "Ikonka jest przy zegarku (pod strzałką). Kliknij, żeby wrócić; prawym przyciskiem zamkniesz.",
+                );
+            }
+        } else if self.unfinished() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.asking_to_quit = true;
+        }
+    }
+
+    /// Okienko „na pewno zamknąć?”.
+    fn guard_quit(&mut self, ctx: &egui::Context) {
         if !self.asking_to_quit {
             return;
         }
@@ -847,9 +891,12 @@ impl App {
         }
         let asking = self.terminals.iter().any(Session::asking)
             || self.parked.iter().any(|p| p.terminals.iter().any(Session::asking));
+        // schowane albo przykryte okno: mówimy o tym przy zegarku
+        let away = self.hidden || !ctx.input(|i| i.focused);
         if asking && !self.asked && self.settings.notify {
             self.status = "Asystent czeka na Twoją zgodę.".into();
-            if !ctx.input(|i| i.focused) {
+            if away {
+                tray::notify("Asystent czeka na zgodę", "Kliknij, żeby zdecydować.");
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                     egui::UserAttentionType::Informational,
                 ));
@@ -858,8 +905,9 @@ impl App {
         self.asked = asking;
         let Some(message) = finished.pop() else { return };
         if self.settings.notify {
-            self.status = message;
-            if !ctx.input(|i| i.focused) {
+            self.status.clone_from(&message);
+            if away {
+                tray::notify("Gotowe", &message);
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                     egui::UserAttentionType::Informational,
                 ));
@@ -920,6 +968,19 @@ impl eframe::App for App {
         theme::BG.to_normalized_gamma_f32()
     }
 
+    /// Wszystko, co musi iść dalej, gdy okno jest schowane.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.apply_disk_changes();
+        self.check_finished(ctx);
+        self.update_quit(ctx);
+        self.window_life(ctx);
+        past::pause(self.hidden);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        tray::remove();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let opacity = if matches!(self.settings.background, Background::Lucid | Background::LiquidGlass) {
@@ -934,8 +995,6 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
         self.shortcuts(&ctx);
-        self.apply_disk_changes();
-        self.check_finished(&ctx);
         let screen = ctx.content_rect();
         let width = screen.width();
         let top = egui::Frame::new().fill(theme::top_fill()).inner_margin(egui::Margin::symmetric(12, 8));
@@ -1047,6 +1106,10 @@ fn main() -> eframe::Result {
             documents.is_dir().then_some(documents)
         })
         .unwrap_or_else(|| PathBuf::from("."));
+    // drugi klik w skrót pokazuje działający program zamiast otwierać kolejny
+    if !tray::single() {
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 850.0])

@@ -147,8 +147,16 @@ fn big_button(ui: &mut egui::Ui, text: &str) -> bool {
 }
 
 impl App {
+    /// Instalator już czeka: zamykamy się naprawdę, nie do zasobnika.
+    pub fn update_quit(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut STATE.lock().unwrap().quit) {
+            self.quit_allowed = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     /// Czy zamknięcie coś by przerwało albo zgubiło.
-    fn unfinished(&self) -> bool {
+    pub fn unfinished(&self) -> bool {
         self.docs.iter().any(crate::editor::Document::dirty)
             || self.terminals.iter().any(Session::busy)
             || self.parked.iter().any(|p| {
@@ -159,10 +167,7 @@ impl App {
     /// Okienko na środku o nowej wersji. Zamyka się tylko krzyżykiem.
     pub fn update_window(&mut self, ctx: &egui::Context) {
         let (release, downloading, note) = {
-            let mut s = STATE.lock().unwrap();
-            if std::mem::take(&mut s.quit) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+            let s = STATE.lock().unwrap();
             if !self.settings.check_updates {
                 return;
             }

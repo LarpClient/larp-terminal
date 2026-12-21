@@ -70,6 +70,8 @@ pub struct Settings {
     pub permission: String,
     /// Czy pytać GitHuba o nowe wersje.
     pub check_updates: bool,
+    /// Krzyżyk chowa okno do ikonki przy zegarku zamiast zamykać program.
+    pub close_to_tray: bool,
     /// Projekty zwinięte na liście rozmów.
     pub collapsed: std::collections::BTreeSet<String>,
     /// Ile prześwituje przy tle Lucid, 0..1.
@@ -101,6 +103,7 @@ impl Default for Settings {
             last_agent: String::new(),
             permission: "manual".into(),
             check_updates: true,
+            close_to_tray: true,
             collapsed: Default::default(),
             see_through: 0.22,
             teams: Default::default(),

@@ -368,6 +368,7 @@ impl App {
                 .inner_margin(egui::Margin::symmetric(12, 10));
             let field = inner.show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                crate::talk_view::paste_image(ui, egui::Id::NULL.with("composer"), &mut self.composer);
                 // Enter wysyła, Shift+Enter to nowa linia
                 let id = egui::Id::NULL.with("composer");
                 if ui.memory(|m| m.has_focus(id)) {

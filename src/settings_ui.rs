@@ -108,6 +108,7 @@ impl App {
                         fx::toggle(ui, &mut self.show_side, "Panel plików");
                         fx::toggle(ui, &mut self.settings.show_media, "Pasek muzyki");
                         fx::toggle(ui, &mut self.settings.check_updates, "Sprawdzaj aktualizacje");
+                        fx::toggle(ui, &mut self.settings.close_to_tray, "Po zamknięciu działaj dalej przy zegarku");
                     });
                     section(ui, "ASYSTENCI", |ui| {
                         fx::toggle(ui, &mut self.settings.follow, "Otwieraj zmienione pliki same");

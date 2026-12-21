@@ -876,7 +876,7 @@ impl Talk {
                 self.advance(ctx, stage, &replies);
             }
             if self.stage == Stage::Idle {
-                self.finished = self.started.take().is_some_and(|t| t.elapsed() > Duration::from_secs(8));
+                self.finished = self.started.take().is_some_and(|t| t.elapsed() > Duration::from_secs(3));
             }
             self.save();
             ctx.request_repaint();
@@ -1139,7 +1139,7 @@ impl Talk {
                 }
             }
             _ => {
-                add(&["run", "--format", "json", "--thinking"]);
+                add(&["run", "--standalone", "--format", "json", "--thinking"]);
                 if self.permission == FULL {
                     add(&["--auto"]);
                 }

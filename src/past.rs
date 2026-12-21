@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -17,6 +18,13 @@ pub struct PastChat {
     pub path: PathBuf,
     /// Czat zapisany przez Larp Terminal (z całym zespołem), a nie sama sesja narzędzia.
     pub saved: bool,
+}
+
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// Przy schowanym oknie listy rozmów nikt nie ogląda.
+pub fn pause(on: bool) {
+    PAUSED.store(on, Ordering::Relaxed);
 }
 
 #[derive(Default)]
@@ -43,7 +51,7 @@ impl Past {
                 let due = done.0 != roots
                     || version != store::changes()
                     || done.1.elapsed().unwrap_or_default() > Duration::from_secs(20);
-                if due && !roots.is_empty() {
+                if due && !roots.is_empty() && !PAUSED.load(Ordering::Relaxed) {
                     version = store::changes();
                     for root in &roots {
                         let chats = scan(root, &mut cache);
@@ -209,13 +217,15 @@ fn scan(root: &Path, cache: &mut Cache) -> Vec<PastChat> {
     let mut own = Vec::new();
     let entries = std::fs::read_dir(store::dir()).into_iter().flatten().flatten();
     for path in entries.map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")) {
-        let (Some(saved), Ok(at)) = (store::load(&path), path.metadata().and_then(|m| m.modified())) else { continue };
+        let Ok(at) = path.metadata().and_then(|m| m.modified()) else { continue };
+        let Some(saved) = summary(&path, at) else { continue };
         if norm(Path::new(&saved.root)) != norm(root) {
             continue;
         }
-        known.extend(saved.seats.iter().filter_map(|s| s.session.clone()));
-        let Some(leader) = saved.seats.first() else { continue };
-        let Some(agent) = ["Claude Code", "Codex", "OpenCode", "Antigravity"].into_iter().find(|a| *a == leader.agent) else { continue };
+        known.extend(saved.sessions.iter().cloned());
+        let Some(agent) = ["Claude Code", "Codex", "OpenCode", "Antigravity"].into_iter().find(|a| *a == saved.leader) else {
+            continue;
+        };
         own.push(PastChat { agent, id: saved.id, title: saved.title, at, path, saved: true });
     }
     chats.retain(|c| !known.contains(&c.id));
@@ -223,6 +233,37 @@ fn scan(root: &Path, cache: &mut Cache) -> Vec<PastChat> {
     chats.sort_by_key(|c| std::cmp::Reverse(c.at));
     chats.truncate(40);
     chats
+}
+
+/// Tyle z zapisanego czatu potrzeba na listę; pełne rozmowy bywają duże.
+#[derive(Clone)]
+struct Summary {
+    root: String,
+    id: String,
+    title: String,
+    leader: String,
+    sessions: Vec<String>,
+}
+
+fn summary(path: &Path, at: SystemTime) -> Option<Summary> {
+    static KNOWN: Mutex<Option<HashMap<PathBuf, (SystemTime, Summary)>>> = Mutex::new(None);
+    let mut known = KNOWN.lock().unwrap();
+    let known = known.get_or_insert_default();
+    if let Some((old, summary)) = known.get(path)
+        && *old == at
+    {
+        return Some(summary.clone());
+    }
+    let saved = store::load(path)?;
+    let summary = Summary {
+        leader: saved.seats.first()?.agent.clone(),
+        sessions: saved.seats.iter().filter_map(|s| s.session.clone()).collect(),
+        root: saved.root,
+        id: saved.id,
+        title: saved.title,
+    };
+    known.insert(path.to_path_buf(), (at, summary.clone()));
+    Some(summary)
 }
 
 fn norm(path: &Path) -> String {

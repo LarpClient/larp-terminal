@@ -76,6 +76,31 @@ fn history(ui: &mut egui::Ui, talk: &Talk, width: f32) {
     }
 }
 
+/// Ctrl+V ze zrzutem ekranu w schowku: zapisujemy obrazek i dopisujemy do wiadomości jego ścieżkę,
+/// bo asystenci otwierają obrazki z dysku.
+pub fn paste_image(ui: &egui::Ui, field: egui::Id, input: &mut String) {
+    if !ui.memory(|m| m.has_focus(field)) {
+        return;
+    }
+    let images: Vec<_> = ui.input(|i| {
+        i.events.iter().filter_map(|e| if let egui::Event::PasteImage(img) = e { Some(img.clone()) } else { None }).collect()
+    });
+    for picture in images {
+        let folder = crate::store::dir().with_file_name("paste");
+        let file = folder.join(format!("{}.png", crate::store::new_id()));
+        let bytes: Vec<u8> = picture.pixels().iter().flat_map(|p| p.to_array()).collect();
+        let (w, h) = (picture.width() as u32, picture.height() as u32);
+        let saved = std::fs::create_dir_all(&folder).is_ok()
+            && image::save_buffer(&file, &bytes, w, h, image::ExtendedColorType::Rgba8).is_ok();
+        if saved {
+            if !input.is_empty() && !input.ends_with(char::is_whitespace) {
+                input.push(' ');
+            }
+            input.push_str(&format!("\"{}\" ", file.display()));
+        }
+    }
+}
+
 /// Odpowiedzi, które właśnie powstają: jedna na całą szerokość albo kilka kolumn obok siebie.
 fn live(ui: &mut egui::Ui, talk: &Talk, reply: &mut Option<(String, bool)>) {
     ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
@@ -193,6 +218,7 @@ fn composer(ui: &mut egui::Ui, talk: &mut Talk, agents: &[Agent], focus: bool, s
                 .show(ui, |ui| {
                     ui.set_width(width - 30.0);
                     let id = ui.make_persistent_id("reply");
+                    paste_image(ui, id, &mut talk.input);
                     // Enter wysyła, Shift+Enter to nowa linia
                     if ui.memory(|m| m.has_focus(id)) {
                         send = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
@@ -427,7 +453,14 @@ fn message(ui: &mut egui::Ui, item: &Item) {
             ui.add_space(6.0);
             speaker(ui, agent, name);
         }
-        Item::Text(text) => markdown(ui, text),
+        Item::Text(text) => {
+            markdown(ui, text);
+            let copy = egui::Label::new(RichText::new("Kopiuj").size(11.0).color(theme::MUTED));
+            let copy = ui.add(copy.selectable(false).sense(Sense::click()));
+            if copy.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Kopiuje całą odpowiedź").clicked() {
+                ui.ctx().copy_text(text.clone());
+            }
+        }
         Item::Thought(text) => {
             let title = RichText::new("Myślał…").size(12.5).color(theme::MUTED);
             egui::CollapsingHeader::new(title).id_salt("thought").show(ui, |ui| {

@@ -10,7 +10,12 @@ use std::path::PathBuf;
 /// Narzędzie, argumenty logowania i polecenie instalacji dla PowerShella.
 const TOOLS: [(&str, &[&str], &str); 4] = [
     ("Claude Code", &["auth", "login"], "irm https://claude.ai/install.ps1 | iex"),
-    ("Codex", &["login"], "irm https://chatgpt.com/codex/install.ps1 | iex"),
+    // instalator Codexa na części komputerów nie umie odczytać architektury, więc podajemy ją sami
+    (
+        "Codex",
+        &["login"],
+        "iex (irm https://chatgpt.com/codex/install.ps1).Replace('[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture', \"'X64'\")",
+    ),
     ("OpenCode", &["auth", "login"], "npm install -g opencode-ai"),
     ("Antigravity", &["login"], "irm https://antigravity.google/cli/install.ps1 | iex"),
 ];

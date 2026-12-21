@@ -33,7 +33,7 @@ pub fn copy_files(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("Uszkodzony instalator: {e}"))?;
     std::fs::create_dir_all(dir).map_err(|e| format!("Nie mogę utworzyć folderu: {e}"))?;
     std::fs::write(dir.join(APP_EXE), app)
-        .map_err(|_| "Nie mogę zapisać programu. Zamknij Larp Terminal i spróbuj ponownie.".to_string())?;
+        .map_err(|_| "Nie mogę zapisać programu. Zamknij Larp Terminal (ikonka przy zegarku, prawy przycisk) i spróbuj ponownie.".to_string())?;
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let target = dir.join(UNINSTALLER);
     if me != target {
@@ -101,7 +101,7 @@ pub fn install(dir: &Path, desktop: bool) -> Result<(), String> {
 pub fn remove_files(dir: &Path) -> Result<(), String> {
     let app = dir.join(APP_EXE);
     if app.exists() {
-        std::fs::remove_file(&app).map_err(|_| "Zamknij Larp Terminal i spróbuj ponownie.".to_string())?;
+        std::fs::remove_file(&app).map_err(|_| "Zamknij Larp Terminal (ikonka przy zegarku, prawy przycisk) i spróbuj ponownie.".to_string())?;
     }
     for ext in STATE {
         let _ = std::fs::remove_file(app.with_extension(ext));
