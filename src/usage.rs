@@ -2,6 +2,7 @@
 //! Czytamy tylko liczby i ścieżki projektów; nic nigdzie nie wysyłamy.
 
 use crate::settings;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, Default)]
 pub struct Tokens {
     /// Wysłane i nowo zapisane w pamięci podręcznej.
     pub input: u64,
@@ -30,7 +31,7 @@ impl Tokens {
     }
 }
 
-#[derive(Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Limit {
     pub label: String,
     pub used: f32,
@@ -99,31 +100,52 @@ pub fn short(n: u64) -> String {
 }
 
 pub struct Usage {
-    pub report: Arc<Mutex<Report>>,
+    pub report: Arc<Mutex<Arc<Report>>>,
 }
 
 impl Usage {
     pub fn start(ctx: &eframe::egui::Context) -> Self {
-        let report = Arc::new(Mutex::new(Report::default()));
+        let report: Arc<Mutex<Arc<Report>>> = Arc::default();
         let shared = report.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let mut scanner = Scanner::default();
+            let mut scanner = Scanner::load();
+            let mut saved: Option<std::time::Instant> = None;
             loop {
                 let next = scanner.scan();
-                *shared.lock().unwrap() = next;
+                *shared.lock().unwrap() = Arc::new(next);
                 ctx.request_repaint();
-                std::thread::sleep(Duration::from_secs(20));
+                // zapis na dysk, żeby następny start nie czytał wszystkich logów od nowa
+                if scanner.changed && saved.is_none_or(|at| at.elapsed() > Duration::from_secs(120)) {
+                    scanner.save();
+                    saved = Some(std::time::Instant::now());
+                }
+                // przy schowanym oknie nikt nie patrzy: liczymy dopiero po powrocie albo co 5 minut
+                let start = std::time::Instant::now();
+                loop {
+                    std::thread::sleep(Duration::from_secs(5));
+                    let wait = if crate::past::paused() { 300 } else { 30 };
+                    if start.elapsed() >= Duration::from_secs(wait) {
+                        break;
+                    }
+                }
             }
         });
         Self { report }
     }
 }
 
+/// Zmień, gdy zmienia się kształt danych w pamięci podręcznej.
+const CACHE_VERSION: u32 = 1;
+
+fn cache_file() -> PathBuf {
+    home().join(".larp-terminal").join("usage.json")
+}
+
 type Stamp = (SystemTime, u64);
 
 /// Wynik z jednego pliku, żeby nie czytać w kółko tych samych logów.
-#[derive(Default, Clone)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 struct FileData {
     project: PathBuf,
     /// Claude: odpowiedź -> tokeny (ta sama bywa w kilku liniach i plikach).
@@ -141,6 +163,8 @@ struct FileData {
 #[derive(Default)]
 struct Scanner {
     cache: HashMap<PathBuf, (Stamp, FileData)>,
+    /// Czy od ostatniego zapisu coś doszło.
+    changed: bool,
 }
 
 fn jsonl_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -162,6 +186,33 @@ fn home() -> PathBuf {
 }
 
 impl Scanner {
+    fn load() -> Self {
+        let text = std::fs::read_to_string(cache_file()).unwrap_or_default();
+        let cache = serde_json::from_str::<(u32, Vec<(PathBuf, Stamp, FileData)>)>(&text)
+            .ok()
+            .filter(|(version, _)| *version == CACHE_VERSION)
+            .map(|(_, list)| list.into_iter().map(|(p, s, d)| (p, (s, d))).collect())
+            .unwrap_or_default();
+        Self { cache, changed: false }
+    }
+
+    fn save(&mut self) {
+        // pliki, których już nie ma, nie zostają w pamięci
+        self.cache.retain(|path, _| path.is_file());
+        let list: Vec<(&PathBuf, &Stamp, &FileData)> = self.cache.iter().map(|(p, (s, d))| (p, s, d)).collect();
+        let Ok(text) = serde_json::to_string(&(CACHE_VERSION, list)) else { return };
+        let file = cache_file();
+        let part = file.with_extension("part");
+        let done = file
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&part, text))
+            .and_then(|()| std::fs::rename(&part, &file));
+        if done.is_ok() {
+            self.changed = false;
+        }
+    }
+
     fn file(&mut self, path: &Path, parse: fn(&Path, &mut FileData)) -> Option<&FileData> {
         let meta = path.metadata().ok()?;
         let stamp = (meta.modified().ok()?, meta.len());
@@ -173,6 +224,7 @@ impl Scanner {
             }
             parse(path, &mut data);
             self.cache.insert(path.to_path_buf(), (stamp, data));
+            self.changed = true;
         }
         self.cache.get(path).map(|(_, d)| d)
     }
@@ -182,11 +234,15 @@ impl Scanner {
 
         let mut files = Vec::new();
         jsonl_files(&home().join(".claude/projects"), 3, &mut files);
-        let mut seen = HashSet::new();
-        for path in files {
-            let Some(data) = self.file(&path, parse_claude) else { continue };
+        for path in &files {
+            self.file(path, parse_claude);
+        }
+        // ta sama odpowiedź bywa w kilku plikach: liczymy ją raz
+        let mut seen: HashSet<&str> = HashSet::new();
+        for path in &files {
+            let Some((_, data)) = self.cache.get(path) else { continue };
             for (id, (model, t)) in &data.replies {
-                if t.main() > 0 && seen.insert(id.clone()) {
+                if t.main() > 0 && seen.insert(id.as_str()) {
                     let key = (data.project.clone(), "Claude Code", model.clone());
                     report.tokens.entry(key).or_default().add(*t);
                 }
@@ -460,6 +516,24 @@ mod tests {
         parse_claude(&path, &mut data);
         assert_eq!(data.replies.len(), 3);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Na prawdziwych logach: po zapisie na dysk te same liczby, a czyta się ułamek tego co za pierwszym razem.
+    #[test]
+    #[ignore]
+    fn cache_gives_the_same_numbers_faster() {
+        let total = |r: &Report| r.tokens.values().fold(0u64, |sum, t| sum + t.main() + t.cached);
+        let _ = std::fs::remove_file(cache_file());
+        let start = std::time::Instant::now();
+        let mut first = Scanner::load();
+        let before = total(&first.scan());
+        println!("bez pamieci: {:.1} s", start.elapsed().as_secs_f32());
+        first.save();
+        let start = std::time::Instant::now();
+        let after = total(&Scanner::load().scan());
+        println!("z pamiecia: {:.2} s", start.elapsed().as_secs_f32());
+        // logi mogły w międzyczasie urosnąć, ale nie zmaleć
+        assert!(after >= before && after - before < before / 100, "{before} {after}");
     }
 
     /// Prawdziwe logi z tego komputera: skan nie może się wywrócić.

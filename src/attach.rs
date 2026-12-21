@@ -40,6 +40,13 @@ pub fn paste(ui: &egui::Ui, field: egui::Id, list: &mut Vec<PathBuf>) {
     if !ui.memory(|m| m.has_focus(field)) {
         return;
     }
+    // Ctrl bywa puszczany chwilę przed V, więc pamiętamy, kiedy ostatnio był wciśnięty
+    let ctrl_id = field.with("ctrl");
+    let now = ui.input(|i| i.time);
+    if ui.input(|i| i.modifiers.command) {
+        ui.data_mut(|d| d.insert_temp(ctrl_id, now));
+    }
+    let ctrl_just = ui.data(|d| d.get_temp::<f64>(ctrl_id)).is_some_and(|at| now - at < 0.5);
     let (images, released) = ui.input(|i| {
         let mut images = Vec::new();
         let mut released = false;
@@ -47,7 +54,7 @@ pub fn paste(ui: &egui::Ui, field: egui::Id, list: &mut Vec<PathBuf>) {
             match event {
                 egui::Event::PasteImage(image) => images.push(image.clone()),
                 // gdy w schowku są same pliki, egui nie zgłasza wklejenia, więc patrzymy na puszczenie V
-                egui::Event::Key { key: egui::Key::V, pressed: false, modifiers, .. } if modifiers.command => {
+                egui::Event::Key { key: egui::Key::V, pressed: false, modifiers, .. } if modifiers.command || ctrl_just => {
                     released = true;
                 }
                 _ => {}
@@ -77,7 +84,8 @@ fn is_picture(path: &Path) -> bool {
         .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"))
 }
 
-/// Miniaturka zdjęcia, wczytywana raz; `None`, gdy to nie zdjęcie albo nie da się go otworzyć.
+/// Miniaturka zdjęcia, wczytywana raz i w tle (duże zdjęcie nie zacina okna); `None`, dopóki się
+/// wczytuje, albo gdy to nie zdjęcie.
 fn thumbnail(ctx: &egui::Context, path: &Path) -> Option<TextureHandle> {
     if !is_picture(path) {
         return None;
@@ -86,14 +94,18 @@ fn thumbnail(ctx: &egui::Context, path: &Path) -> Option<TextureHandle> {
     if let Some(known) = ctx.data(|d| d.get_temp::<Option<TextureHandle>>(id)) {
         return known;
     }
-    let texture = image::open(path).ok().map(|picture| {
+    ctx.data_mut(|d| d.insert_temp(id, None::<TextureHandle>));
+    let (ctx, path) = (ctx.clone(), path.to_path_buf());
+    std::thread::spawn(move || {
+        let Ok(picture) = image::open(&path) else { return };
         let small = picture.thumbnail(480, 480).to_rgba8();
         let size = [small.width() as usize, small.height() as usize];
         let color = egui::ColorImage::from_rgba_unmultiplied(size, small.as_raw());
-        ctx.load_texture(path.to_string_lossy(), color, egui::TextureOptions::LINEAR)
+        let texture = ctx.load_texture(path.to_string_lossy(), color, egui::TextureOptions::LINEAR);
+        ctx.data_mut(|d| d.insert_temp(id, Some(texture)));
+        ctx.request_repaint();
     });
-    ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
-    texture
+    None
 }
 
 /// Jeden kafelek załącznika. Zwraca `true`, gdy kliknięto jego krzyżyk.

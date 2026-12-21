@@ -120,6 +120,18 @@ fn resample(sound: &[f32], rate: u32) -> Vec<f32> {
         .collect()
 }
 
+/// Model zajmuje kilkaset MB, więc po 5 minutach bez dyktowania go zwalniamy.
+fn unload_later() {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let turn = LAST.fetch_add(1, Ordering::Relaxed) + 1;
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(300));
+        if LAST.load(Ordering::Relaxed) == turn {
+            BRAIN.lock().unwrap().take();
+        }
+    });
+}
+
 fn brain() -> Result<Arc<WhisperContext>, String> {
     let mut brain = BRAIN.lock().unwrap();
     if let Some(context) = brain.as_ref() {
@@ -159,6 +171,7 @@ pub fn recognize(mut sound: Vec<f32>) -> Result<String, String> {
         text.push_str(&segment.to_str_lossy().map_err(|e| e.to_string())?);
     }
     let text = text.trim().to_string();
+    unload_later();
     if text.is_empty() {
         Err("Nie zrozumiałem. Powiedz jeszcze raz.".into())
     } else {

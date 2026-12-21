@@ -132,7 +132,7 @@ impl Terminal {
                         };
                         *a = Some((start, now));
                     }
-                    ctx.request_repaint();
+                    ctx.request_repaint_after(Duration::from_millis(50));
                 }
             });
         }

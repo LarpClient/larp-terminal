@@ -23,6 +23,9 @@ pub struct Saved {
     pub title: String,
     pub seats: Vec<SavedSeat>,
     pub log: Vec<Item>,
+    /// Sesje modeli, które już z tej rozmowy wyszły; bez nich pokazywałyby się jako osobne czaty.
+    #[serde(default)]
+    pub retired: Vec<String>,
 }
 
 /// Rośnie po każdym zapisie, żeby lista rozmów odświeżyła się od razu.

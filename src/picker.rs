@@ -59,6 +59,7 @@ pub fn pretty(agent: &str, model: Option<&str>) -> (String, bool) {
     (words.join(" "), free)
 }
 
+#[derive(Default)]
 struct Row<'a> {
     icon: Option<(Icon, Color32)>,
     name: &'a str,
@@ -69,12 +70,6 @@ struct Row<'a> {
     chosen: bool,
     arrow: bool,
     muted: bool,
-}
-
-impl Default for Row<'_> {
-    fn default() -> Self {
-        Self { icon: None, name: "", note: "", badge: "", side: "", chosen: false, arrow: false, muted: false }
-    }
 }
 
 fn row(ui: &mut egui::Ui, r: Row<'_>) -> Response {

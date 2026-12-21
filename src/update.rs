@@ -7,6 +7,8 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
 
+/// Zwykła strona najnowszego wydania: przekierowuje na jego numer i nie ma limitu zapytań jak API.
+const PAGE: &str = "https://github.com/LarpClient/larp-terminal/releases/latest";
 const LATEST: &str = "https://api.github.com/repos/LarpClient/larp-terminal/releases/latest";
 /// Instalator bierzemy tylko stąd.
 const DOWNLOADS: &str = "https://github.com/LarpClient/larp-terminal/releases/download/";
@@ -69,28 +71,57 @@ fn newer(json: &str, mine: &str) -> Option<Release> {
 
 static CHECK_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// `curl` z Windowsa. Nie odrzucamy certyfikatu tylko dlatego, że serwer unieważnień nie odpowiada
+/// (częste za niektórymi antywirusami); sam certyfikat dalej jest sprawdzany.
+fn curl() -> Command {
+    let mut cmd = hidden("curl.exe");
+    cmd.args(["-sS", "--ssl-revoke-best-effort", "--max-time", "600", "--connect-timeout", "20"]);
+    cmd
+}
+
+/// Numer wersji z adresu, na który przekierowuje strona najnowszego wydania.
+fn tag_of(redirect: &str) -> Option<String> {
+    let tag = redirect.trim().rsplit_once("/releases/tag/")?.1;
+    number(tag)?;
+    Some(tag.to_string())
+}
+
+/// `Ok(Some)`, gdy jest nowsze wydanie; `Err` z powodem, gdy nie dało się sprawdzić.
+fn look(mine: &str) -> Result<Option<Release>, String> {
+    let out = curl()
+        .args(["-o", "NUL", "-w", "%{redirect_url}", PAGE])
+        .output()
+        .map_err(|_| "brakuje curl.exe w Windowsie".to_string())?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        return Err(why.lines().next().unwrap_or("brak połączenia").chars().take(120).collect());
+    }
+    let tag = tag_of(&String::from_utf8_lossy(&out.stdout)).ok_or("GitHub nie podał numeru wydania")?;
+    if number(&tag) <= number(mine) {
+        return Ok(None);
+    }
+    // API daje sumę kontrolną pliku; bez niego (np. wyczerpany limit) i tak można pobrać
+    let full = curl().args(["-L", "--fail", LATEST]).output().ok().filter(|o| o.status.success());
+    let release = full.and_then(|o| newer(&String::from_utf8_lossy(&o.stdout), mine));
+    Ok(Some(release.unwrap_or_else(|| Release {
+        version: tag.trim_start_matches('v').to_string(),
+        url: format!("{DOWNLOADS}{tag}/{SETUP}"),
+        sha256: None,
+    })))
+}
+
 /// Sprawdza przy starcie, potem co 5 minut i na życzenie.
 pub fn start(ctx: &egui::Context) {
     let ctx = ctx.clone();
     std::thread::spawn(move || loop {
-        let answer = hidden("curl.exe").args(["-sSL", "--fail", "--max-time", "20", LATEST]).output();
-        let result = match answer {
-            Ok(out) if out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                match newer(&text, env!("CARGO_PKG_VERSION")) {
-                    Some(release) => {
-                        let note = format!("Jest nowsza wersja: {}", release.version);
-                        STATE.lock().unwrap().newer = Some(release);
-                        (true, note)
-                    }
-                    None if serde_json::from_str::<serde_json::Value>(&text).is_ok() => {
-                        (true, "Masz najnowszą wersję.".to_string())
-                    }
-                    None => (false, "GitHub odpowiedział czymś dziwnym.".to_string()),
-                }
+        let result = match look(env!("CARGO_PKG_VERSION")) {
+            Ok(Some(release)) => {
+                let note = format!("Jest nowsza wersja: {}", release.version);
+                STATE.lock().unwrap().newer = Some(release);
+                (true, note)
             }
-            Ok(_) => (false, "GitHub nie odpowiada (albo blokuje zapytania). Spróbuj za chwilę.".to_string()),
-            Err(_) => (false, "Nie mogę sprawdzić: brakuje curl.exe w Windowsie.".to_string()),
+            Ok(None) => (true, "Masz najnowszą wersję.".to_string()),
+            Err(why) => (false, format!("Nie mogę sprawdzić: {why}")),
         };
         STATE.lock().unwrap().checked = Some((result.0, result.1, std::time::Instant::now()));
         ctx.request_repaint();
@@ -141,7 +172,7 @@ fn checksum(file: &Path) -> Option<String> {
 
 fn fetch(release: &Release) -> Result<PathBuf, String> {
     let file = std::env::temp_dir().join(SETUP);
-    let done = hidden("curl.exe").args(["-sSL", "--fail", "-o"]).arg(&file).arg(&release.url).status();
+    let done = curl().args(["-L", "--fail", "-o"]).arg(&file).arg(&release.url).status();
     if !done.is_ok_and(|s| s.success()) {
         return Err("Nie udało się pobrać. Sprawdź internet.".into());
     }
@@ -285,6 +316,24 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_version_from_the_redirect() {
+        let url = "https://github.com/LarpClient/larp-terminal/releases/tag/v0.3.4";
+        assert_eq!(tag_of(url).as_deref(), Some("v0.3.4"));
+        assert_eq!(tag_of("https://github.com/x/y"), None);
+        assert_eq!(tag_of(""), None);
+    }
+
+    /// Prawdziwe sprawdzenie na GitHubie: dla starej wersji coś znajdzie, dla bardzo nowej nic.
+    #[test]
+    #[ignore]
+    fn checks_the_real_releases() {
+        let release = look("0.0.1").unwrap().unwrap();
+        println!("najnowsze: {} suma: {}", release.version, release.sha256.is_some());
+        assert!(release.url.starts_with(DOWNLOADS));
+        assert!(look("99.0.0").unwrap().is_none());
+    }
 
     #[test]
     fn offers_only_a_newer_release_from_our_page() {

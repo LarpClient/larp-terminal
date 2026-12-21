@@ -1,6 +1,7 @@
 //! "Co teraz leci": systemowe sterowanie multimediami Windows.
 //! Widać tu wszystko, co pokazuje panel multimediów: Larpify, Spotify, YouTube w przeglądarce.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,6 +23,13 @@ pub enum Command {
     Next,
 }
 
+static SHOWN: AtomicBool = AtomicBool::new(true);
+
+/// Czy pasek muzyki jest włączony w ustawieniach.
+pub fn show(on: bool) {
+    SHOWN.store(on, Ordering::Relaxed);
+}
+
 pub struct Media {
     pub track: Arc<Mutex<Option<Track>>>,
     commands: Sender<Command>,
@@ -35,8 +43,11 @@ impl Media {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let Ok(manager) = Manager::RequestAsync().and_then(|op| op.join()) else { return };
+            let mut playing_now = false;
             loop {
-                match inbox.recv_timeout(Duration::from_millis(900)) {
+                // gdy nic nie gra, zaglądamy rzadziej
+                let wait = if playing_now { 1000 } else { 3000 };
+                match inbox.recv_timeout(Duration::from_millis(wait)) {
                     Ok(command) => {
                         if let Some(s) = pick(&manager) {
                             let _ = match command {
@@ -50,7 +61,12 @@ impl Media {
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
+                if !SHOWN.load(Ordering::Relaxed) || crate::past::paused() {
+                    playing_now = false;
+                    continue;
+                }
                 let now = pick(&manager).and_then(|s| describe(&s));
+                playing_now = now.as_ref().is_some_and(|t| t.playing);
                 let mut current = shared.lock().unwrap();
                 if *current != now {
                     *current = now;
@@ -98,7 +114,8 @@ fn describe(s: &Session) -> Option<Track> {
     let progress = s.GetTimelineProperties().ok().and_then(|t| {
         let end = t.EndTime().ok()?.Duration;
         let pos = t.Position().ok()?.Duration;
-        (end > 0).then(|| (pos as f32 / end as f32).clamp(0.0, 1.0))
+        // co pół procenta: drobniejsze zmiany i tak nie są widoczne na pasku
+        (end > 0).then(|| ((pos as f32 / end as f32).clamp(0.0, 1.0) * 200.0).round() / 200.0)
     });
     Some(Track {
         title,

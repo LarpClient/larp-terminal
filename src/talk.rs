@@ -682,6 +682,8 @@ pub struct Talk {
     /// Pod tym numerem czat leży na dysku.
     pub id: String,
     pub title: String,
+    /// Sesje zdjętych i podmienionych modeli.
+    retired: Vec<String>,
     /// Czy coś tu napisano; samo oglądanie starej rozmowy nie tworzy jej kopii.
     touched: bool,
     saved_at: Instant,
@@ -717,6 +719,7 @@ impl Talk {
             finished: false,
             id: store::new_id(),
             title: String::new(),
+            retired: Vec::new(),
             touched: false,
             saved_at: Instant::now(),
         }
@@ -741,6 +744,7 @@ impl Talk {
         talk.id = saved.id;
         talk.title = saved.title;
         talk.log = saved.log;
+        talk.retired = saved.retired;
         Some(talk)
     }
 
@@ -748,12 +752,13 @@ impl Talk {
     pub fn ids(&self) -> Vec<String> {
         let mut ids = vec![self.id.clone()];
         ids.extend(self.seats.iter().filter_map(|s| s.state.lock().unwrap().session.clone()));
+        ids.extend(self.retired.iter().cloned());
         ids
     }
 
     /// Czy to ta rozmowa: po numerze czatu albo sesji któregoś modelu.
     pub fn holds(&self, id: &str) -> bool {
-        self.id == id || self.seats.iter().any(|s| s.state.lock().unwrap().session.as_deref() == Some(id))
+        self.ids().iter().any(|known| known == id)
     }
 
     #[cfg(test)]
@@ -790,7 +795,7 @@ impl Talk {
             })
             .collect();
         let (root, id, title) = (self.cwd.to_string_lossy().into_owned(), self.id.clone(), self.title.clone());
-        store::save(&Saved { id, root, title, seats, log });
+        store::save(&Saved { id, root, title, seats, log, retired: self.retired.clone() });
         self.saved_at = Instant::now();
     }
 
@@ -814,6 +819,7 @@ impl Talk {
             seat.effort = new.effort.clone();
         } else {
             // nowe narzędzie dostanie przy pierwszej odpowiedzi całą dotychczasową rozmowę
+            self.retired.extend(seat.state.lock().unwrap().session.clone());
             *seat = new;
         }
     }
@@ -827,7 +833,8 @@ impl Talk {
 
     pub fn remove(&mut self, index: usize) {
         if !self.busy() && self.seats.len() > 1 && index < self.seats.len() {
-            self.seats.remove(index);
+            let gone = self.seats.remove(index);
+            self.retired.extend(gone.state.lock().unwrap().session.clone());
         }
     }
 
@@ -1295,7 +1302,8 @@ fn read_events(
             _ => opencode_event(&mut s, &v),
         }
         drop(s);
-        ctx.request_repaint();
+        // porcji przychodzi dużo naraz: jedna klatka wystarcza na kilka
+        ctx.request_repaint_after(Duration::from_millis(50));
     }
 }
 

@@ -29,6 +29,11 @@ pub fn pause(on: bool) {
     PAUSED.store(on, Ordering::Relaxed);
 }
 
+/// Okno schowane do zasobnika: prace w tle zwalniają.
+pub fn paused() -> bool {
+    PAUSED.load(Ordering::Relaxed)
+}
+
 #[derive(Default)]
 struct Shared {
     roots: Vec<PathBuf>,
@@ -52,14 +57,12 @@ impl Past {
                 let roots = data.lock().unwrap().roots.clone();
                 let due = done.0 != roots
                     || version != store::changes()
-                    || done.1.elapsed().unwrap_or_default() > Duration::from_secs(20);
+                    || done.1.elapsed().unwrap_or_default() > Duration::from_secs(30);
                 if due && !roots.is_empty() && !PAUSED.load(Ordering::Relaxed) {
                     version = store::changes();
-                    for root in &roots {
-                        let chats = scan(root, &mut cache);
-                        data.lock().unwrap().chats.insert(root.clone(), chats);
-                        ctx.request_repaint();
-                    }
+                    let all = scan_all(&roots, &mut cache);
+                    data.lock().unwrap().chats.extend(roots.iter().cloned().zip(all));
+                    ctx.request_repaint();
                     done = (roots, SystemTime::now());
                 }
                 std::thread::sleep(Duration::from_millis(400));
@@ -192,52 +195,91 @@ fn jsonl(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 
 type Cache = HashMap<PathBuf, (SystemTime, Option<(PathBuf, PastChat)>)>;
 
+#[cfg(test)]
 fn scan(root: &Path, cache: &mut Cache) -> Vec<PastChat> {
+    scan_all(&[root.to_path_buf()], cache).remove(0)
+}
+
+/// Plik z rozmową, czytany ponownie tylko po zmianie.
+fn cached(cache: &mut Cache, path: &Path, read: impl Fn(&Path) -> Option<(PathBuf, PastChat)>) -> Option<(PathBuf, PastChat)> {
+    let at = path.metadata().and_then(|m| m.modified()).ok()?;
+    if cache.get(path).is_none_or(|(old, _)| *old != at) {
+        cache.insert(path.to_path_buf(), (at, read(path)));
+    }
+    cache.get(path).and_then(|(_, found)| found.clone())
+}
+
+/// Rozmowy dla kolejnych projektów. Codex, OpenCode i zapisane czaty czytamy raz dla wszystkich.
+fn scan_all(roots: &[PathBuf], cache: &mut Cache) -> Vec<Vec<PastChat>> {
+    let mut files = Vec::new();
+    jsonl(&home().join(".codex/sessions"), 4, &mut files);
+    let codex: Vec<(String, PastChat)> = files
+        .iter()
+        .filter_map(|p| cached(cache, p, codex_chat))
+        .map(|(cwd, chat)| (norm(&cwd), chat))
+        .collect();
+    let opencode = opencode_chats();
+    let own: Vec<(PathBuf, SystemTime, Summary)> = std::fs::read_dir(store::dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|path| {
+            let at = path.metadata().and_then(|m| m.modified()).ok()?;
+            let summary = summary(&path, at)?;
+            Some((path, at, summary))
+        })
+        .collect();
+    roots.iter().map(|root| chats_for(root, cache, &codex, &opencode, &own)).collect()
+}
+
+fn chats_for(
+    root: &Path,
+    cache: &mut Cache,
+    codex: &[(String, PastChat)],
+    opencode: &[(String, PastChat)],
+    own: &[(PathBuf, SystemTime, Summary)],
+) -> Vec<PastChat> {
+    let key = norm(root);
     let mut files = Vec::new();
     jsonl(&home().join(".claude/projects").join(claude_folder(root)), 0, &mut files);
-    let claude_count = files.len();
-    jsonl(&home().join(".codex/sessions"), 4, &mut files);
-    let mut chats = Vec::new();
-    for (i, path) in files.into_iter().enumerate() {
-        let Ok(at) = path.metadata().and_then(|m| m.modified()) else { continue };
-        if cache.get(&path).is_none_or(|(old, _)| *old != at) {
-            let found = if i < claude_count {
-                claude_chat(&path).map(|c| (root.to_path_buf(), c))
-            } else {
-                codex_chat(&path)
-            };
-            cache.insert(path.clone(), (at, found));
-        }
-        if let Some((_, Some((cwd, chat)))) = cache.get(&path)
-            && norm(cwd) == norm(root)
-        {
-            chats.push(chat.clone());
-        }
-    }
-    chats.extend(opencode_chats(root));
+    let mut chats: Vec<PastChat> = files
+        .iter()
+        .filter_map(|p| cached(cache, p, |path| claude_chat(path).map(|c| (root.to_path_buf(), c))))
+        .map(|(_, chat)| chat)
+        .collect();
+    chats.extend(codex.iter().filter(|(dir, _)| *dir == key).map(|(_, c)| c.clone()));
+    chats.extend(opencode.iter().filter(|(dir, _)| *dir == key).take(20).map(|(_, c)| c.clone()));
+
     // czaty zapisane przez program zastępują pojedyncze sesje, z których się składają
-    let mut known = HashSet::new();
-    let mut own = Vec::new();
-    let entries = std::fs::read_dir(store::dir()).into_iter().flatten().flatten();
-    for path in entries.map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")) {
-        let Ok(at) = path.metadata().and_then(|m| m.modified()) else { continue };
-        let Some(saved) = summary(&path, at) else { continue };
-        if norm(Path::new(&saved.root)) != norm(root) {
+    let mut known: HashSet<&str> = HashSet::new();
+    let mut mine = Vec::new();
+    for (path, at, saved) in own {
+        if norm(Path::new(&saved.root)) != key {
             continue;
         }
-        known.extend(saved.sessions.iter().cloned());
+        known.extend(saved.sessions.iter().map(String::as_str));
         let Some(agent) = ["Claude Code", "Codex", "OpenCode", "Antigravity"].into_iter().find(|a| *a == saved.leader) else {
             continue;
         };
         let mut ids = vec![saved.id.clone()];
         ids.extend(saved.sessions.iter().cloned());
-        own.push(PastChat { agent, id: saved.id, title: saved.title, at, path, saved: true, ids });
+        mine.push(PastChat {
+            agent,
+            id: saved.id.clone(),
+            title: saved.title.clone(),
+            at: *at,
+            path: path.clone(),
+            saved: true,
+            ids,
+        });
     }
-    chats.retain(|c| !known.contains(&c.id));
+    chats.retain(|c| !known.contains(c.id.as_str()));
     for chat in &mut chats {
         chat.ids = vec![chat.id.clone()];
     }
-    chats.extend(own);
+    chats.extend(mine);
     chats.sort_by_key(|c| std::cmp::Reverse(c.at));
     chats.truncate(40);
     chats
@@ -265,7 +307,7 @@ fn summary(path: &Path, at: SystemTime) -> Option<Summary> {
     let saved = store::load(path)?;
     let summary = Summary {
         leader: saved.seats.first()?.agent.clone(),
-        sessions: saved.seats.iter().filter_map(|s| s.session.clone()).collect(),
+        sessions: saved.seats.iter().filter_map(|s| s.session.clone()).chain(saved.retired).collect(),
         root: saved.root,
         id: saved.id,
         title: saved.title,
@@ -278,8 +320,9 @@ fn norm(path: &Path) -> String {
     path.to_string_lossy().to_lowercase().replace('/', "\\")
 }
 
-/// Rozmowy OpenCode dla folderu, bez tych, które zespół otworzył dla pomocników.
-fn opencode_chats(root: &Path) -> Vec<PastChat> {
+/// Rozmowy OpenCode wszystkich folderów (znormalizowana ścieżka, rozmowa), najnowsze pierwsze,
+/// bez tych, które zespół otworzył dla pomocników.
+fn opencode_chats() -> Vec<(String, PastChat)> {
     use rusqlite::{Connection, OpenFlags};
     let database = home().join(".local/share/opencode/opencode.db");
     let Ok(db) = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY) else { return Vec::new() };
@@ -292,17 +335,16 @@ fn opencode_chats(root: &Path) -> Vec<PastChat> {
     });
     let Ok(rows) = rows else { return Vec::new() };
     rows.flatten()
-        .filter(|(_, directory, _, _)| norm(Path::new(directory)) == norm(root))
-        .filter_map(|(id, _, updated, first)| {
+        .filter_map(|(id, directory, updated, first)| {
             let first = first?;
             if helper(&first) {
                 return None;
             }
             let title = title_from(serde_json::from_str::<Value>(&first).ok()?["text"].as_str()?)?;
             let at = SystemTime::UNIX_EPOCH + Duration::from_millis(updated.try_into().ok()?);
-            Some(PastChat { agent: "OpenCode", id, title, at, path: database.clone(), saved: false, ids: Vec::new() })
+            let chat = PastChat { agent: "OpenCode", id, title, at, path: database.clone(), saved: false, ids: Vec::new() };
+            Some((norm(Path::new(&directory)), chat))
         })
-        .take(20)
         .collect()
 }
 
@@ -315,6 +357,15 @@ mod tests {
         assert_eq!(claude_folder(Path::new("C:\\Users\\a b\\.x\\y")), "C--Users-a-b--x-y");
         assert_eq!(title_from("\n  napraw to\ndalej"), Some("napraw to".into()));
         assert_eq!(title_from("<system-reminder>"), None);
+    }
+
+    #[test]
+    fn swapping_a_model_keeps_its_old_session_in_the_same_chat() {
+        use crate::talk::{Item, Seat, Talk};
+        let mut talk = Talk::new(Path::new("x"), Seat::new("OpenCode", Path::new("x"), None, None));
+        talk.resume("ses_old", vec![Item::User("hej".into())]);
+        talk.change(0, Seat::new("Claude Code", Path::new("x"), None, None));
+        assert!(talk.holds("ses_old"));
     }
 
     #[test]

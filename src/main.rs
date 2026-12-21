@@ -849,6 +849,8 @@ impl App {
             return;
         }
         let text = format!("Dodano do wiadomości: {}", dropped.len());
+        self.show_plugins = false;
+        self.overview = false;
         if self.home || self.terminals.is_empty() {
             attach::add(&mut self.attachments, dropped);
             self.focus_composer = true;
@@ -1041,6 +1043,7 @@ impl eframe::App for App {
         self.update_quit(ctx);
         self.window_life(ctx);
         past::pause(self.hidden);
+        media::show(self.settings.show_media);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
