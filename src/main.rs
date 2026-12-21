@@ -14,10 +14,13 @@ mod past;
 mod picker;
 mod project;
 mod search;
+mod session;
 mod settings;
 mod settings_ui;
 mod sidebar;
 mod stars;
+mod talk;
+mod talk_view;
 mod term;
 mod theme;
 mod topbar;
@@ -32,11 +35,13 @@ use editor::{code_view, diff_view, Document};
 use media::Media;
 use project::{diff, read_text, Project};
 use search::{Mode, Outcome, Search};
+use session::{Body, Session};
 use settings::{Background, Settings};
 use usage::{short, Report, Usage};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use talk::Talk;
 use term::Terminal;
 
 /// Gotowe polecenia dla osób, które nie wiedzą, jak zacząć.
@@ -60,7 +65,8 @@ pub struct App {
     agents: Vec<Agent>,
     pub docs: Vec<Document>,
     pub active: usize,
-    terminals: Vec<Terminal>,
+    /// Otwarte rozmowy (czaty i, dla części narzędzi, terminale).
+    terminals: Vec<Session>,
     active_term: usize,
     settings: Settings,
     saved_settings: Settings,
@@ -314,54 +320,57 @@ impl App {
     }
 
     fn start(&mut self, ctx: &egui::Context, index: usize) {
-        self.launch(ctx, index, Vec::new(), None, None);
+        self.launch(ctx, index, None, None, None);
     }
 
-    /// `extra` to dodatkowe argumenty, `later` to polecenie do wpisania po starcie.
+    /// Nowa albo wznowiona rozmowa, od razu z poleceniem, jeśli jest.
     fn launch(
         &mut self,
         ctx: &egui::Context,
         index: usize,
-        extra: Vec<String>,
         topic: Option<String>,
-        later: Option<String>,
+        prompt: Option<String>,
+        resume: Option<&past::PastChat>,
     ) {
         let agent = &self.agents[index];
-        let mut args = Vec::new();
         let mut title = agent.name.to_string();
-        let resuming = extra.first().is_some_and(|a| a.contains("resume"));
-        if let Some(model) = agent.selected.as_ref().filter(|_| !resuming) {
-            // OpenCode przyjmuje wybór modelu tylko w swoim prostszym trybie `mini`
-            if agent.name == "OpenCode" {
-                args.push("mini".into());
-            }
-            args.push(agent.model_flag.to_string());
-            args.push(model.clone());
+        // wznowiona rozmowa zostaje przy swoim modelu
+        let model = agent.selected.clone().filter(|_| resume.is_none());
+        if let Some(model) = &model {
             title = format!("{title} · {}", model.rsplit('/').next().unwrap_or(model));
         }
-        if let Some(effort) = agent.effort.as_ref().filter(|_| !resuming) {
-            match agent.name {
-                "Claude Code" => args.extend(["--effort".to_string(), effort.clone()]),
-                "Codex" => args.extend(["-c".to_string(), format!("model_reasoning_effort={effort}")]),
-                _ => {}
+        let body = if talk::supports(agent.name) {
+            let mut chat = Talk::new(agent.name, &agent.exe, &self.project.root);
+            chat.model = model;
+            chat.effort = agent.effort.clone().filter(|_| resume.is_none());
+            chat.permission = self.settings.permission.clone();
+            if let Some(past) = resume {
+                chat.resume(&past.id, talk::history(past.agent, &past.path));
             }
-        }
-        if agent.name == "Claude Code" {
-            args.extend(usage::claude_args());
-        }
-        args.extend(extra);
-        match Terminal::spawn(ctx, title, &agent.exe, &args, &self.project.root) {
-            Ok(mut t) => {
-                t.agent = agent.name.to_string();
-                t.topic = topic;
-                t.pending = later;
-                self.terminals.push(t);
-                self.active_term = self.terminals.len() - 1;
-                self.home = false;
-                self.overview = false;
+            if let Some(prompt) = prompt {
+                chat.send(ctx, prompt);
             }
-            Err(e) => self.status = format!("Nie udało się uruchomić {}: {e}", agent.name),
-        }
+            Body::Talk(Box::new(chat))
+        } else {
+            let mut args = Vec::new();
+            if let Some(model) = model {
+                args.extend([agent.model_flag.to_string(), model]);
+            }
+            match Terminal::spawn(ctx, &agent.exe, &args, &self.project.root) {
+                Ok(mut t) => {
+                    t.pending = prompt;
+                    Body::Term(Box::new(t))
+                }
+                Err(e) => {
+                    self.status = format!("Nie udało się uruchomić {}: {e}", agent.name);
+                    return;
+                }
+            }
+        };
+        self.terminals.push(Session::new(title, agent.name, topic, body));
+        self.active_term = self.terminals.len() - 1;
+        self.home = false;
+        self.overview = false;
     }
 
     pub fn pick_folder(&mut self, ctx: &egui::Context) {
@@ -687,7 +696,7 @@ impl App {
                     }
                 }
             }
-            if has_terminal && fx::button(ui, "Wyślij do asystenta").on_hover_text("Wpisuje ścieżkę pliku w terminal").clicked() {
+            if has_terminal && fx::button(ui, "Wyślij do asystenta").on_hover_text("Dopisuje ścieżkę pliku do wiadomości").clicked() {
                 send = true;
             }
             if doc.conflict {
@@ -737,8 +746,8 @@ impl App {
         if ctx.input(|i| i.viewport().close_requested()) && !self.quit_allowed {
             let dirty = self.docs.iter().any(Document::dirty)
                 || self.parked.iter().any(|p| p.docs.iter().any(Document::dirty));
-            let mut working = self.terminals.iter().any(term::Terminal::busy);
-            working |= self.parked.iter().any(|p| p.terminals.iter().any(term::Terminal::busy));
+            let mut working = self.terminals.iter().any(Session::busy);
+            working |= self.parked.iter().any(|p| p.terminals.iter().any(Session::busy));
             if dirty || working {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.asking_to_quit = true;
@@ -770,6 +779,7 @@ impl App {
         let mut finished = Vec::new();
         let mut any = !self.terminals.is_empty();
         for t in &mut self.terminals {
+            t.pump(ctx);
             if t.just_finished() && !t.title.starts_with("PowerShell") {
                 finished.push(format!("{} skończył pracę.", t.title));
             }
@@ -777,6 +787,7 @@ impl App {
         for p in &mut self.parked {
             any |= !p.terminals.is_empty();
             for t in &mut p.terminals {
+                t.pump(ctx);
                 if t.just_finished() && !t.title.starts_with("PowerShell") {
                     finished.push(format!("{} skończył w projekcie {}.", t.title, name_of(&p.project.root)));
                     p.done = true;
@@ -945,8 +956,8 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    // starsze, jeszcze otwarte okna wołają nas tym trybem: nie otwieramy wtedy drugiego okna
     if std::env::args().nth(1).as_deref() == Some("--statusline") {
-        usage::statusline();
         return Ok(());
     }
     let root = std::env::args_os()

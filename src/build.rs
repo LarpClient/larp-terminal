@@ -73,7 +73,7 @@ impl App {
             format!("{command}; if ($?) {{ exit 0 }} else {{ exit 1 }}"),
         ];
         let shell = Path::new("powershell.exe");
-        match Terminal::spawn(ctx, "Build".into(), shell, &args, &self.project.root) {
+        match Terminal::spawn(ctx, shell, &args, &self.project.root) {
             Ok(mut t) => {
                 t.focus_next = false;
                 self.build.job = Some(t);

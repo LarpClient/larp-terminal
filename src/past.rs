@@ -13,6 +13,7 @@ pub struct PastChat {
     pub id: String,
     pub title: String,
     pub at: SystemTime,
+    pub path: PathBuf,
 }
 
 #[derive(Default)]
@@ -119,6 +120,7 @@ fn claude_chat(path: &Path) -> Option<PastChat> {
         id: path.file_stem()?.to_string_lossy().into_owned(),
         title: named.or(first)?,
         at: path.metadata().ok()?.modified().ok()?,
+        path: path.to_path_buf(),
     })
 }
 
@@ -141,7 +143,8 @@ fn codex_chat(path: &Path) -> Option<(PathBuf, PastChat)> {
             }
         }
     }
-    let chat = PastChat { agent: "Codex", id: id?, title: title?, at: path.metadata().ok()?.modified().ok()? };
+    let at = path.metadata().ok()?.modified().ok()?;
+    let chat = PastChat { agent: "Codex", id: id?, title: title?, at, path: path.to_path_buf() };
     Some((cwd?, chat))
 }
 
@@ -206,6 +209,11 @@ mod tests {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let chats = scan(parent, &mut Cache::new());
         println!("rozmowy: {}", chats.len());
+        for chat in chats.iter().take(5) {
+            let items = crate::talk::history(chat.agent, &chat.path);
+            println!("{}: {} wpisów w czacie", chat.agent, items.len());
+            assert!(!items.is_empty(), "pusta historia: {}", chat.path.display());
+        }
         assert!(chats.iter().all(|c| !c.title.is_empty() && !c.id.is_empty()));
     }
 }

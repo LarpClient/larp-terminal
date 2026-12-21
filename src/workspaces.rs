@@ -5,7 +5,7 @@
 
 use crate::build::Build;
 use crate::project::Project;
-use crate::term::Terminal;
+use crate::session::Session;
 use crate::{editor::Document, fx, name_of, sidebar, theme, App, Change};
 use eframe::egui::{self, Color32, RichText, Sense, Vec2};
 use std::collections::{HashMap, HashSet};
@@ -16,7 +16,7 @@ pub struct Parked {
     pub project: Project,
     pub docs: Vec<Document>,
     pub active: usize,
-    pub terminals: Vec<Terminal>,
+    pub terminals: Vec<Session>,
     pub active_term: usize,
     pub history: Vec<Change>,
     pub last_seen: HashMap<PathBuf, String>,
@@ -74,7 +74,7 @@ impl App {
         next.done = false;
         self.parked.push(next);
         if let Some(t) = self.terminals.get_mut(self.active_term) {
-            t.focus_next = true;
+            t.focus();
         }
         self.confirm_revert = None;
         self.home = self.terminals.is_empty();
@@ -167,7 +167,7 @@ impl App {
     /// Siatka wszystkich asystentów ze wszystkich projektów; można w nich od razu pisać.
     pub fn overview_panel(&mut self, ui: &mut egui::Ui) {
         let here = name_of(&self.project.root);
-        let mut cells: Vec<(PathBuf, String, &mut Terminal)> = Vec::new();
+        let mut cells: Vec<(PathBuf, String, &mut Session)> = Vec::new();
         for t in &mut self.terminals {
             cells.push((self.project.root.clone(), format!("{here}  ·  {}", t.title), t));
         }

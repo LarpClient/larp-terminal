@@ -54,6 +54,8 @@ pub struct Settings {
     pub zoom: f32,
     /// Asystent wybrany ostatnio na ekranie nowej rozmowy.
     pub last_agent: String,
+    /// Tryb zgód Claude'a w czacie (patrz `talk_view::PERMISSIONS`).
+    pub permission: String,
     /// Numer wyglądu; starsze ustawienia dostają raz nowy, czarny.
     #[serde(default)]
     pub look: u8,
@@ -77,6 +79,7 @@ impl Default for Settings {
             show_media: true,
             zoom: 1.0,
             last_agent: String::new(),
+            permission: "manual".into(),
             look: 1,
             commands: Default::default(),
         }

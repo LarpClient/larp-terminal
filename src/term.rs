@@ -40,10 +40,6 @@ impl vt100::Callbacks for Replies {
 type Parser = vt100::Parser<Replies>;
 
 pub struct Terminal {
-    pub title: String,
-    /// Nazwa asystenta i pierwsze polecenie (do listy rozmów).
-    pub agent: String,
-    pub topic: Option<String>,
     /// Polecenie do wpisania, gdy program będzie gotowy.
     pub pending: Option<String>,
     started: Instant,
@@ -72,7 +68,6 @@ fn nz(v: u16) -> NonZeroU16 {
 impl Terminal {
     pub fn spawn(
         ctx: &egui::Context,
-        title: String,
         exe: &Path,
         args: &[String],
         cwd: &Path,
@@ -142,9 +137,6 @@ impl Terminal {
             });
         }
         Ok(Self {
-            title,
-            agent: String::new(),
-            topic: None,
             pending: None,
             started: Instant::now(),
             parser,
@@ -180,20 +172,6 @@ impl Terminal {
         self.parser.lock().unwrap().screen_mut().set_scrollback(0);
         self.send(text.as_bytes());
         self.focus_next = true;
-    }
-
-    /// Wpisuje polecenie i od razu je zatwierdza. Czyści to, co było w polu.
-    pub fn run_command(&mut self, command: &str) {
-        self.type_text("\x15");
-        self.type_text(command);
-        // chwila przerwy, żeby Enter nie został uznany za część wklejonego tekstu
-        let writer = self.writer.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(250));
-            let mut w = writer.lock().unwrap();
-            let _ = w.write_all(b"\r");
-            let _ = w.flush();
-        });
     }
 
     /// `None`, dopóki program działa.
@@ -570,7 +548,7 @@ mod tests {
     fn shell_output_reaches_screen() {
         let ctx = egui::Context::default();
         let args = ["-NoProfile".to_string(), "-Command".into(), "Write-Output ('siema-' + (6*7))".into()];
-        let t = Terminal::spawn(&ctx, "test".into(), Path::new("powershell.exe"), &args, Path::new(".")).unwrap();
+        let t = Terminal::spawn(&ctx, Path::new("powershell.exe"), &args, Path::new(".")).unwrap();
         let start = Instant::now();
         while !t.parser.lock().unwrap().screen().contents().contains("siema-42") {
             assert!(start.elapsed() < Duration::from_secs(20), "brak tekstu z terminala");

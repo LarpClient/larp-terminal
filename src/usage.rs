@@ -4,7 +4,7 @@
 use crate::settings;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -371,44 +371,6 @@ fn claude_limits() -> Option<Vec<Limit>> {
         })
         .collect();
     (!out.is_empty()).then_some(out)
-}
-
-/// Tryb paska statusu: Claude Code podaje nam na wejściu m.in. swoje limity.
-pub fn statusline() {
-    let mut input = String::new();
-    let _ = std::io::stdin().read_to_string(&mut input);
-    let Ok(v) = serde_json::from_str::<Value>(&input) else { return };
-    let limits = &v["rate_limits"];
-    let mut line = v["model"]["display_name"].as_str().unwrap_or("Claude").to_string();
-    if limits.is_object() {
-        let _ = std::fs::write(settings::file("limits"), limits.to_string());
-        for (key, label) in [("five_hour", "5h"), ("seven_day", "tydz.")] {
-            if let Some(p) = limits[key]["used_percentage"].as_f64() {
-                line.push_str(&format!(" · {label} {p:.0}%"));
-            }
-        }
-    }
-    println!("{line}");
-}
-
-/// Dodatkowe ustawienia tylko dla Claude'a uruchomionego stąd (nie ruszamy plików użytkownika).
-pub fn claude_args() -> Vec<String> {
-    let own = home().join(".claude/settings.json");
-    let has_own = std::fs::read_to_string(own)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .is_some_and(|v| v.get("statusLine").is_some());
-    if has_own {
-        return Vec::new();
-    }
-    let Ok(exe) = std::env::current_exe() else { return Vec::new() };
-    let command = format!("\"{}\" --statusline", exe.to_string_lossy().replace('\\', "/"));
-    let path = settings::file("claude.json");
-    let body = serde_json::json!({ "statusLine": { "type": "command", "command": command } });
-    if std::fs::write(&path, body.to_string()).is_err() {
-        return Vec::new();
-    }
-    vec!["--settings".into(), path.to_string_lossy().into_owned()]
 }
 
 #[cfg(test)]

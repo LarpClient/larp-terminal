@@ -5,7 +5,7 @@
 <h1 align="center">Larp Terminal</h1>
 
 <p align="center">
-  Lekkie okno do pracy z asystentami AI na Windowsie: terminale, pliki i zmiany w jednym miejscu.<br>
+  Lekkie okno do pracy z asystentami AI na Windowsie: czat, pliki i zmiany w jednym miejscu.<br>
   Napisane w Ruście.
 </p>
 
@@ -17,8 +17,9 @@
 
 ## Co potrafi
 
+- **Normalny czat zamiast terminala:** Claude Code, Codex i OpenCode odpowiadają w dymkach; widać, co czytają i zmieniają, a Claude pyta o zgodę przyciskami „Zezwól” i „Odmów”.
 - **Jedno pole do pisania:** wybierasz asystenta i model z listy, piszesz i wysyłasz. Wcześniejsze rozmowy Claude Code i Codex wznawiasz jednym kliknięciem.
-- **Kilku asystentów naraz:** Claude Code, Codex, OpenCode, Antigravity CLI, Gemini CLI i zwykły PowerShell, obok siebie na jednym ekranie.
+- **Kilku asystentów naraz:** Claude Code, Codex i OpenCode jako czaty, a Antigravity CLI, Gemini CLI i PowerShell jako terminale, obok siebie na jednym ekranie.
 - **Widać, co się zmieniło:** zmienione pliki otwierają się same, z dodanymi i usuniętymi liniami. Zmiany można zatwierdzić albo cofnąć.
 - **Kilka projektów:** karty jak w przeglądarce i podgląd wszystkich asystentów na jednym ekranie.
 - **Zbuduj i Uruchom:** z wynikiem na żywo i przyciskiem „Napraw z AI”.
@@ -61,4 +62,5 @@ Testy: `cargo test --release`.
 
 - Tylko Windows 10 i 11.
 - Limit Claude Code pojawia się po pierwszej odpowiedzi Claude'a uruchomionego z programu (plany Pro i Max).
+- Codex w czacie nie pyta o zgodę: zmienia pliki tylko w obrębie projektu. OpenCode działa według swoich ustawień zgód.
 - OpenCode i Antigravity nie zapisują limitów na dysku, więc ich nie ma.

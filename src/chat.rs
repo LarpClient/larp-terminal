@@ -1,7 +1,7 @@
 //! Rozmowy: lista po lewej, ekran nowej rozmowy z wyborem modelu i widok rozmowy.
 
 use crate::past::PastChat;
-use crate::term::Terminal;
+use crate::session::Body;
 use crate::topbar::{draw, Icon};
 use crate::usage::short;
 use crate::{fx, limits, name_of, theme, App, PROMPTS};
@@ -236,7 +236,7 @@ impl App {
             self.active_term = i;
             self.home = false;
             if let Some(t) = self.terminals.get_mut(i) {
-                t.focus_next = true;
+                t.focus();
             }
         }
         if let Some(chat) = resume {
@@ -246,12 +246,7 @@ impl App {
 
     fn resume(&mut self, ctx: &egui::Context, chat: &PastChat) {
         let Some(index) = self.agents.iter().position(|a| a.name == chat.agent) else { return };
-        let extra = if chat.agent == "Codex" {
-            vec!["resume".to_string(), chat.id.clone()]
-        } else {
-            vec!["--resume".to_string(), chat.id.clone()]
-        };
-        self.launch(ctx, index, extra, Some(chat.title.clone()), None);
+        self.launch(ctx, index, Some(chat.title.clone()), None, Some(chat));
     }
 
     /// Ekran nowej rozmowy: powitanie, pole na polecenie i wybór modelu.
@@ -361,16 +356,10 @@ impl App {
     fn send_new(&mut self, ctx: &egui::Context, prompt: String) {
         let topic: String = prompt.lines().next().unwrap_or_default().chars().take(60).collect();
         let index = self.pick;
-        // tam, gdzie narzędzie przyjmuje polecenie przy starcie, przekazujemy je argumentem
-        let (extra, later) = match self.agents[index].name {
-            "Claude Code" | "Codex" => (vec!["--".to_string(), prompt], None),
-            "OpenCode" => (vec!["--prompt".to_string(), prompt], None),
-            _ => (Vec::new(), Some(prompt)),
-        };
-        self.launch(ctx, index, extra, Some(topic), later);
+        self.launch(ctx, index, Some(topic), Some(prompt), None);
     }
 
-    /// Otwarta rozmowa: nagłówek z modelem i terminal.
+    /// Otwarta rozmowa: nagłówek z modelem i czat.
     pub fn chat_view(&mut self, ui: &mut egui::Ui) {
         self.active_term = self.active_term.min(self.terminals.len().saturating_sub(1));
         let report = self.usage.report.lock().unwrap().clone();
@@ -391,7 +380,7 @@ impl App {
                         let button = fx::button(ui, format!("Model: {}  ▾", model_label(a.selected.as_ref())));
                         egui::Popup::menu(&button).show(|ui| {
                             ui.set_width(300.0);
-                            let live = agent == "Claude Code";
+                            let live = crate::talk::supports(&agent);
                             theme::heading(ui, if live { "PRZEŁĄCZ W TEJ ROZMOWIE" } else { "NOWA ROZMOWA Z MODELEM" });
                             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                                 for m in &models {
@@ -413,8 +402,11 @@ impl App {
         if let Some((index, model, live)) = switch {
             self.agents[index].selected = Some(model.clone());
             if live {
-                if let Some(t) = self.terminals.get_mut(self.active_term) {
-                    t.run_command(&format!("/model {model}"));
+                if let Some(t) = self.terminals.get_mut(self.active_term)
+                    && let Body::Talk(talk) = &mut t.body
+                {
+                    // od następnej wiadomości, rozmowa zostaje ta sama
+                    talk.model = Some(model);
                 }
             } else {
                 self.start(ui.ctx(), index);
@@ -428,7 +420,10 @@ impl App {
             return;
         }
         if let Some(t) = self.terminals.get_mut(self.active_term) {
-            Terminal::ui(t, ui);
+            t.ui(ui);
+            if let Body::Talk(talk) = &t.body {
+                self.settings.permission.clone_from(&talk.permission);
+            }
         }
     }
 
