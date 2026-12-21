@@ -13,6 +13,7 @@ mod files;
 mod media;
 mod past;
 mod picker;
+mod plugins;
 mod project;
 mod search;
 mod session;
@@ -78,6 +79,13 @@ pub struct App {
     saved_settings: Settings,
     show_settings: bool,
     show_usage: bool,
+    show_plugins: bool,
+    /// Własny plugin w trakcie wpisywania: (nazwa, adres albo pakiet).
+    custom: (String, String),
+    custom_open: bool,
+    plugin_search: String,
+    /// 0 = wszystkie, 1 = tylko dodane.
+    plugin_tab: u8,
     /// Nazwa nowego projektu, gdy otwarte jest okienko.
     new_project: Option<(String, PathBuf, bool)>,
     usage: Usage,
@@ -155,6 +163,7 @@ fn setup_style(ctx: &egui::Context) {
     for (name, file, family, first) in [
         ("segoe", "segoeui.ttf", egui::FontFamily::Proportional, true),
         ("consolas", "consola.ttf", egui::FontFamily::Monospace, true),
+        ("georgia", "georgia.ttf", egui::FontFamily::Name("title".into()), true),
         ("symbols", "seguisym.ttf", egui::FontFamily::Proportional, false),
         ("symbols", "seguisym.ttf", egui::FontFamily::Monospace, false),
     ] {
@@ -167,6 +176,9 @@ fn setup_style(ctx: &egui::Context) {
             list.push(name.into());
         }
     }
+    // gdyby nie było Georgii, tytuły piszemy zwykłą czcionką
+    let fallback = fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default();
+    fonts.families.entry(egui::FontFamily::Name("title".into())).or_default().extend(fallback);
     ctx.set_fonts(fonts);
 }
 
@@ -194,6 +206,11 @@ impl App {
             saved_settings: Settings::load(),
             show_settings: false,
             show_usage: false,
+            show_plugins: false,
+            custom: Default::default(),
+            custom_open: false,
+            plugin_search: String::new(),
+            plugin_tab: 0,
             new_project: None,
             usage: Usage::start(&cc.egui_ctx),
             clipboard: None,
@@ -1110,7 +1127,9 @@ impl eframe::App for App {
                         .size_range(140.0..=600.0)
                         .show(ui, |ui| self.build_panel(ui));
                 }
-                if self.home || self.terminals.is_empty() {
+                if self.show_plugins {
+                    self.plugins_page(ui);
+                } else if self.home || self.terminals.is_empty() {
                     self.home_view(ui);
                 } else {
                     self.chat_view(ui);

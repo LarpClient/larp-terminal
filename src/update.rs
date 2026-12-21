@@ -28,10 +28,12 @@ struct State {
     /// Instalator czeka, aż program się zamknie.
     quit: bool,
     note: Option<String>,
+    /// Wynik ostatniego sprawdzenia: (czy się udało, opis, kiedy).
+    checked: Option<(bool, String, std::time::Instant)>,
 }
 
 static STATE: Mutex<State> =
-    Mutex::new(State { newer: None, closed: None, downloading: false, quit: false, note: None });
+    Mutex::new(State { newer: None, closed: None, downloading: false, quit: false, note: None, checked: None });
 
 fn hidden(program: &str) -> Command {
     let mut cmd = Command::new(program);
@@ -65,19 +67,70 @@ fn newer(json: &str, mine: &str) -> Option<Release> {
     })
 }
 
-/// Sprawdza przy starcie, a potem co 5 minut.
+static CHECK_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sprawdza przy starcie, potem co 5 minut i na życzenie.
 pub fn start(ctx: &egui::Context) {
     let ctx = ctx.clone();
     std::thread::spawn(move || loop {
         let answer = hidden("curl.exe").args(["-sSL", "--fail", "--max-time", "20", LATEST]).output();
-        if let Ok(out) = answer
-            && let Some(release) = newer(&String::from_utf8_lossy(&out.stdout), env!("CARGO_PKG_VERSION"))
-        {
-            STATE.lock().unwrap().newer = Some(release);
-            ctx.request_repaint();
+        let result = match answer {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                match newer(&text, env!("CARGO_PKG_VERSION")) {
+                    Some(release) => {
+                        let note = format!("Jest nowsza wersja: {}", release.version);
+                        STATE.lock().unwrap().newer = Some(release);
+                        (true, note)
+                    }
+                    None if serde_json::from_str::<serde_json::Value>(&text).is_ok() => {
+                        (true, "Masz najnowszą wersję.".to_string())
+                    }
+                    None => (false, "GitHub odpowiedział czymś dziwnym.".to_string()),
+                }
+            }
+            Ok(_) => (false, "GitHub nie odpowiada (albo blokuje zapytania). Spróbuj za chwilę.".to_string()),
+            Err(_) => (false, "Nie mogę sprawdzić: brakuje curl.exe w Windowsie.".to_string()),
+        };
+        STATE.lock().unwrap().checked = Some((result.0, result.1, std::time::Instant::now()));
+        ctx.request_repaint();
+        for _ in 0..300 {
+            if CHECK_NOW.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
         }
-        std::thread::sleep(Duration::from_secs(300));
     });
+}
+
+/// Sekcja „O programie” w Ustawieniach.
+pub fn about(ui: &mut egui::Ui) {
+    ui.label(RichText::new(format!("Larp Terminal {}", env!("CARGO_PKG_VERSION"))).strong());
+    let (checked, newer) = {
+        let s = STATE.lock().unwrap();
+        (s.checked.clone(), s.newer.is_some())
+    };
+    ui.horizontal(|ui| {
+        if crate::fx::button(ui, "Sprawdź aktualizacje").clicked() {
+            CHECK_NOW.store(true, std::sync::atomic::Ordering::Relaxed);
+            // okienko o nowej wersji wraca, nawet jeśli je wcześniej zamknięto
+            STATE.lock().unwrap().closed = None;
+        }
+        match &checked {
+            Some((ok, text, at)) => {
+                let color = if *ok { theme::ADDED } else { theme::REMOVED };
+                let ago = at.elapsed().as_secs();
+                let when = if ago < 60 { "przed chwilą".to_string() } else { format!("{} min temu", ago / 60) };
+                ui.label(RichText::new(format!("{text} ({when})")).size(12.5).color(color));
+            }
+            None => {
+                ui.label(RichText::new("Jeszcze nie sprawdzono.").size(12.5).color(theme::MUTED));
+            }
+        }
+    });
+    if newer {
+        ui.label(RichText::new("Okienko z aktualizacją pokaże się samo.").size(12.0).color(theme::MUTED));
+    }
 }
 
 fn checksum(file: &Path) -> Option<String> {

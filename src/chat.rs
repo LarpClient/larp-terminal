@@ -159,15 +159,21 @@ impl App {
         if new_chat_button(ui, self.home && !self.overview).clicked() {
             self.home = true;
             self.overview = false;
+            self.show_plugins = false;
             self.focus_composer = true;
         }
         ui.add_space(4.0);
         let muted = theme::MUTED;
         if item(ui, Some((Icon::Grid, muted)), "Wszystkie naraz", "", self.overview).clicked() {
             self.overview = !self.overview;
+            self.show_plugins = false;
         }
         if item(ui, Some((Icon::Chart, muted)), "Konta i limity", "", self.show_usage).clicked() {
             self.show_usage = !self.show_usage;
+        }
+        if item(ui, Some((Icon::Hex, muted)), "Pluginy", "", self.show_plugins).clicked() {
+            self.show_plugins = !self.show_plugins;
+            self.overview = false;
         }
         if item(ui, Some((Icon::Folder, muted)), "Pliki projektu", "", self.show_side).clicked() {
             self.show_side = !self.show_side;
@@ -271,6 +277,9 @@ impl App {
                 p.terminals.remove(i);
                 p.active_term = p.active_term.min(p.terminals.len().saturating_sub(1));
             }
+        }
+        if open.is_some() || resume.is_some() {
+            self.show_plugins = false;
         }
         if let Some((root, i)) = open {
             self.open_folder(ui.ctx(), root);

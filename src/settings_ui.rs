@@ -103,6 +103,7 @@ impl App {
                             }
                         });
                     });
+                    section(ui, "O PROGRAMIE", crate::update::about);
                     section(ui, "CO POKAZYWAĆ", |ui| {
                         fx::toggle(ui, &mut self.show_nav, "Lista rozmów");
                         fx::toggle(ui, &mut self.show_side, "Panel plików");
