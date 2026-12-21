@@ -25,7 +25,7 @@
 - **Konta i aktualizacje:** instalacja i logowanie asystentów z programu, a nowa wersja instaluje się jednym przyciskiem.
 - **Zbuduj i Uruchom:** z wynikiem na żywo i przyciskiem „Napraw z AI”.
 - **Zużycie i limity:** tokeny na model, projekt i narzędzie oraz limity Claude Code, Codex i Antigravity.
-- **Kopiowanie i wklejanie:** Ctrl+C i Ctrl+V dla tekstu, a zrzut ekranu wklejony Ctrl+V dołącza się do wiadomości jako plik.
+- **Pliki w czacie:** przeciągnij zdjęcia, pliki albo foldery na okno, albo skopiuj je w Eksploratorze i wciśnij Ctrl+V; zrzut ekranu też się wkleja. Asystent dostaje ich ścieżki.
 - **Działa w tle:** krzyżyk chowa program do ikonki przy zegarku, a gdy asystent skończy albo czeka na zgodę, dostajesz powiadomienie Windows (można wyłączyć w Ustawieniach).
 - **Edytor i pliki:** panel z prawej strony, drzewo z kolorami typów, wyszukiwanie (`Ctrl+K` pliki, `Ctrl+F` tekst), menu pod prawym przyciskiem.
 - **Wygląd:** tła (także przezroczyste Lucid i Liquid Glass, gwiazdy, zorza albo własne zdjęcie), animacje przycisków, kolor motywu.

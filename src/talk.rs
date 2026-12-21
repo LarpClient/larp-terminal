@@ -458,7 +458,14 @@ fn agy_event(s: &mut State, v: &Value) {
                 ));
             }
             if let Some(error) = r["error"].as_str().filter(|e| !e.is_empty()) {
-                s.note(format!("Antigravity: {error}"));
+                s.note(if error.contains("safety filter") {
+                    // komunikat Google jest długi i pełen linków; tłumaczymy, co z tym zrobić
+                    "Filtr bezpieczeństwa Google zablokował tę wiadomość. To bywa pomyłka: przeformułuj polecenie \
+                     (bez przekleństw i ostrych słów) albo wybierz innego asystenta w menu pod nazwą modelu."
+                        .to_string()
+                } else {
+                    format!("Antigravity: {error}")
+                });
             }
             s.end_turn();
         }
@@ -1464,6 +1471,15 @@ mod tests {
         assert!(matches!(&s.items[0], Item::Tool(t) if t.detail == "echo hi" && t.output == "hi"));
         assert!(matches!(&s.items[1], Item::Text(t) if t == "Gotowe"));
         assert!(s.since.is_none());
+    }
+
+    #[test]
+    fn explains_the_google_safety_filter() {
+        let s = run(
+            &[r#"{"event":"result","result":{"status":"ERROR","error":"A response attempt was blocked by content safety filters: ..."}}"#],
+            agy_event,
+        );
+        assert!(matches!(&s.items[0], Item::Note(t) if t.contains("Filtr bezpieczeństwa") && !t.contains("http")));
     }
 
     #[test]

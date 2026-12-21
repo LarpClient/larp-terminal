@@ -76,15 +76,36 @@ fn history(ui: &mut egui::Ui, talk: &Talk, width: f32) {
     }
 }
 
-/// Ctrl+V ze zrzutem ekranu w schowku: zapisujemy obrazek i dopisujemy do wiadomości jego ścieżkę,
-/// bo asystenci otwierają obrazki z dysku.
+/// Dopisuje do wiadomości ścieżki w cudzysłowach; asystenci otwierają pliki i foldery z dysku.
+pub fn attach(input: &mut String, paths: &[std::path::PathBuf]) {
+    for path in paths {
+        if !input.is_empty() && !input.ends_with(char::is_whitespace) {
+            input.push(' ');
+        }
+        input.push_str(&format!("\"{}\" ", path.display()));
+    }
+}
+
+/// Wklejanie do pola: zrzut ekranu zapisujemy jako plik, a pliki skopiowane w Eksploratorze
+/// dopisujemy jako ścieżki.
 pub fn paste_image(ui: &egui::Ui, field: egui::Id, input: &mut String) {
     if !ui.memory(|m| m.has_focus(field)) {
         return;
     }
-    let images: Vec<_> = ui.input(|i| {
-        i.events.iter().filter_map(|e| if let egui::Event::PasteImage(img) = e { Some(img.clone()) } else { None }).collect()
+    let (images, paste) = ui.input(|i| {
+        let images: Vec<_> = i
+            .events
+            .iter()
+            .filter_map(|e| if let egui::Event::PasteImage(img) = e { Some(img.clone()) } else { None })
+            .collect();
+        (images, i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))))
     });
+    if paste {
+        let files = crate::win::clipboard_files();
+        if !files.is_empty() {
+            attach(input, &files);
+        }
+    }
     for picture in images {
         let folder = crate::store::dir().with_file_name("paste");
         let file = folder.join(format!("{}.png", crate::store::new_id()));
@@ -93,10 +114,7 @@ pub fn paste_image(ui: &egui::Ui, field: egui::Id, input: &mut String) {
         let saved = std::fs::create_dir_all(&folder).is_ok()
             && image::save_buffer(&file, &bytes, w, h, image::ExtendedColorType::Rgba8).is_ok();
         if saved {
-            if !input.is_empty() && !input.ends_with(char::is_whitespace) {
-                input.push(' ');
-            }
-            input.push_str(&format!("\"{}\" ", file.display()));
+            attach(input, &[file]);
         }
     }
 }

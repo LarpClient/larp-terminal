@@ -797,6 +797,48 @@ impl App {
         }
     }
 
+    /// Pliki i foldery przeciągnięte na okno trafiają do pola aktywnej rozmowy.
+    fn drop_files(&mut self, ctx: &egui::Context) {
+        let (hovering, dropped) = ctx.input(|i| {
+            (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>())
+        });
+        if hovering {
+            let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("drop"));
+            let painter = ctx.layer_painter(layer);
+            let screen = ctx.content_rect();
+            painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(170));
+            painter.rect_stroke(
+                screen.shrink(18.0),
+                18.0,
+                egui::Stroke::new(2.0, theme::accent()),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                "Upuść tutaj zdjęcia, pliki albo foldery",
+                egui::FontId::proportional(24.0),
+                theme::TEXT,
+            );
+        }
+        if dropped.is_empty() {
+            return;
+        }
+        let text = format!("Dodano do wiadomości: {}", dropped.len());
+        if self.home || self.terminals.is_empty() {
+            talk_view::attach(&mut self.composer, &dropped);
+            self.focus_composer = true;
+        } else if let Some(session) = self.terminals.get_mut(self.active_term)
+            && let Body::Talk(talk) = &mut session.body
+        {
+            talk_view::attach(&mut talk.input, &dropped);
+            session.focus();
+        } else {
+            return;
+        }
+        self.status = text;
+    }
+
     fn show_window(&mut self, ctx: &egui::Context) {
         self.hidden = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1082,6 +1124,7 @@ impl eframe::App for App {
         self.usage_window(&ctx);
         self.new_project_window(&ctx);
         self.file_dialog_window(&ctx);
+        self.drop_files(&ctx);
         self.update_window(&ctx);
         self.guard_quit(&ctx);
         window::resize_edges(&ctx);
