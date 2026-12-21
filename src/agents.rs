@@ -14,6 +14,8 @@ pub struct Agent {
     pub models: Arc<Mutex<Vec<String>>>,
     /// Wybrany model, `None` = domyślny narzędzia.
     pub selected: Option<String>,
+    /// Poziom myślenia (Claude Code i Codex), `None` = domyślny.
+    pub effort: Option<String>,
 }
 
 fn env_dir(name: &str) -> PathBuf {
@@ -92,7 +94,7 @@ fn codex_models() -> Vec<String> {
 }
 
 fn agent(name: &'static str, exe: PathBuf, model_flag: &'static str, models: Vec<String>) -> Agent {
-    Agent { name, exe, model_flag, models: Arc::new(Mutex::new(models)), selected: None }
+    Agent { name, exe, model_flag, models: Arc::new(Mutex::new(models)), selected: None, effort: None }
 }
 
 pub fn detect(ctx: &eframe::egui::Context) -> Vec<Agent> {

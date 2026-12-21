@@ -24,6 +24,10 @@ pub enum Icon {
     Monitor,
     Spark,
     Logo,
+    Burst,
+    Hex,
+    Square,
+    Refresh,
 }
 
 pub fn draw(painter: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
@@ -100,6 +104,39 @@ pub fn draw(painter: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
                 painter.add(Shape::convex_polygon(vec![tip, b, a], color, Stroke::NONE));
             }
             painter.rect_filled(Rect::from_center_size(c, Vec2::splat(3.5)), 0.0, color);
+        }
+        Icon::Burst => {
+            for i in 0..6 {
+                let a = i as f32 * std::f32::consts::PI / 6.0;
+                let dir = Vec2::new(a.cos(), a.sin()) * 7.0;
+                segment(c - dir, c + dir);
+            }
+        }
+        Icon::Hex => {
+            let points: Vec<Pos2> = (0..6)
+                .map(|i| {
+                    let a = i as f32 * std::f32::consts::TAU / 6.0 - std::f32::consts::FRAC_PI_2;
+                    c + Vec2::new(a.cos(), a.sin()) * 7.5
+                })
+                .collect();
+            painter.add(Shape::closed_line(points, line));
+            painter.circle_filled(c, 2.0, color);
+        }
+        Icon::Square => {
+            painter.rect_stroke(Rect::from_center_size(c, Vec2::splat(13.0)), 3.0, line, StrokeKind::Middle);
+            painter.rect_filled(Rect::from_center_size(c, Vec2::splat(5.0)), 1.0, color);
+        }
+        Icon::Refresh => {
+            let arc: Vec<Pos2> = (1..=10)
+                .map(|i| {
+                    let a = i as f32 * std::f32::consts::TAU / 12.0;
+                    c + Vec2::new(a.cos(), a.sin()) * 6.0
+                })
+                .collect();
+            let end = arc[arc.len() - 1];
+            painter.add(Shape::line(arc, line));
+            segment(end, end + Vec2::new(-1.0, -4.5));
+            segment(end, end + Vec2::new(-4.5, 0.5));
         }
         Icon::Logo => {
             segment(p(-7.0, -6.0), p(-1.0, 0.0));

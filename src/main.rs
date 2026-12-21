@@ -11,6 +11,7 @@ mod fx;
 mod files;
 mod media;
 mod past;
+mod picker;
 mod project;
 mod search;
 mod settings;
@@ -337,6 +338,13 @@ impl App {
             args.push(agent.model_flag.to_string());
             args.push(model.clone());
             title = format!("{title} · {}", model.rsplit('/').next().unwrap_or(model));
+        }
+        if let Some(effort) = agent.effort.as_ref().filter(|_| !resuming) {
+            match agent.name {
+                "Claude Code" => args.extend(["--effort".to_string(), effort.clone()]),
+                "Codex" => args.extend(["-c".to_string(), format!("model_reasoning_effort={effort}")]),
+                _ => {}
+            }
         }
         if agent.name == "Claude Code" {
             args.extend(usage::claude_args());
