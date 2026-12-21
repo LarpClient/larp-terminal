@@ -3,10 +3,12 @@
 
 mod accounts;
 mod agents;
+mod attach;
 mod auth;
 mod background;
 mod build;
 mod chat;
+mod chats;
 mod editor;
 mod fx;
 mod files;
@@ -83,6 +85,7 @@ pub struct App {
     /// Własny plugin w trakcie wpisywania: (nazwa, adres albo pakiet).
     custom: (String, String),
     custom_open: bool,
+    chat_dialog: Option<chats::ChatDialog>,
     plugin_search: String,
     /// 0 = wszystkie, 1 = tylko dodane.
     plugin_tab: u8,
@@ -125,6 +128,8 @@ pub struct App {
     /// Ekran nowej rozmowy zamiast otwartej.
     home: bool,
     composer: String,
+    /// Załączniki wiadomości na ekranie startowym.
+    attachments: Vec<PathBuf>,
     focus_composer: bool,
     /// Numer asystenta wybranego dla nowej rozmowy.
     pick: usize,
@@ -209,6 +214,7 @@ impl App {
             show_plugins: false,
             custom: Default::default(),
             custom_open: false,
+            chat_dialog: None,
             plugin_search: String::new(),
             plugin_tab: 0,
             new_project: None,
@@ -231,6 +237,7 @@ impl App {
             show_side: false,
             home: true,
             composer: String::new(),
+            attachments: Vec::new(),
             focus_composer: true,
             pick: 0,
             model_filter: String::new(),
@@ -843,12 +850,12 @@ impl App {
         }
         let text = format!("Dodano do wiadomości: {}", dropped.len());
         if self.home || self.terminals.is_empty() {
-            talk_view::attach(&mut self.composer, &dropped);
+            attach::add(&mut self.attachments, dropped);
             self.focus_composer = true;
         } else if let Some(session) = self.terminals.get_mut(self.active_term)
             && let Body::Talk(talk) = &mut session.body
         {
-            talk_view::attach(&mut talk.input, &dropped);
+            attach::add(&mut talk.attachments, dropped);
             session.focus();
         } else {
             return;
@@ -1144,6 +1151,7 @@ impl eframe::App for App {
         self.new_project_window(&ctx);
         self.file_dialog_window(&ctx);
         self.drop_files(&ctx);
+        self.chat_dialog_window(&ctx);
         self.update_window(&ctx);
         self.guard_quit(&ctx);
         window::resize_edges(&ctx);

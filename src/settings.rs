@@ -74,6 +74,12 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Projekty zwinięte na liście rozmów.
     pub collapsed: std::collections::BTreeSet<String>,
+    /// Własne katalogi na rozmowy, w kolejności tworzenia.
+    pub catalogs: Vec<String>,
+    /// Numer rozmowy -> katalog, własna nazwa, ukrycie po usunięciu.
+    pub chat_catalog: std::collections::BTreeMap<String, String>,
+    pub chat_names: std::collections::BTreeMap<String, String>,
+    pub hidden_chats: std::collections::BTreeSet<String>,
     /// Ile prześwituje przy tle Lucid, 0..1.
     pub see_through: f32,
     /// Folder projektu -> dodatkowe modele w każdym czacie tego projektu.
@@ -105,6 +111,10 @@ impl Default for Settings {
             check_updates: true,
             close_to_tray: true,
             collapsed: Default::default(),
+            catalogs: Vec::new(),
+            chat_catalog: Default::default(),
+            chat_names: Default::default(),
+            hidden_chats: Default::default(),
             see_through: 0.22,
             teams: Default::default(),
             look: 1,

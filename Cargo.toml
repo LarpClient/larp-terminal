@@ -1,6 +1,6 @@
 [package]
 name = "larp-terminal"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 
 [dependencies]
@@ -19,6 +19,8 @@ similar = "3.3.0"
 trash = "5.4.2"
 vt100 = "0.18.1"
 raw-window-handle = "0.6"
+# bez tego egui ma tylko własny, wewnętrzny schowek: nic nie da się wkleić z innych programów
+egui-winit = { version = "0.38.1", default-features = false, features = ["clipboard"] }
 windows = { version = "0.62", features = [
     "Media_Control",
     "Foundation",
@@ -44,6 +46,9 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "unwind"
+
+[dev-dependencies]
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 
 [build-dependencies]
 winresource = "0.1.34"

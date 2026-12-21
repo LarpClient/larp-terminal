@@ -28,6 +28,7 @@
 - **Pliki w czacie:** przeciągnij zdjęcia, pliki albo foldery na okno, albo skopiuj je w Eksploratorze i wciśnij Ctrl+V; zrzut ekranu też się wkleja. Asystent dostaje ich ścieżki.
 - **Działa w tle:** krzyżyk chowa program do ikonki przy zegarku, a gdy asystent skończy albo czeka na zgodę, dostajesz powiadomienie Windows (można wyłączyć w Ustawieniach).
 - **Pluginy:** strona z serwerami MCP (Figma, Context7, Notion, Playwright i inne), dodawanymi jednym kliknięciem do Claude Code, Codexa, OpenCode i Antigravity.
+- **Katalogi:** rozmowy można układać we własne katalogi, a pod prawym przyciskiem zmienić nazwę, przenieść albo usunąć.
 - **Edytor i pliki:** panel z prawej strony, drzewo z kolorami typów, wyszukiwanie (`Ctrl+K` pliki, `Ctrl+F` tekst), menu pod prawym przyciskiem.
 - **Wygląd:** tła (także przezroczyste Lucid i Liquid Glass, gwiazdy, zorza albo własne zdjęcie), animacje przycisków, kolor motywu.
 - **Muzyka:** pasek „co teraz leci” z przewijaniem utworów (Larpify, Spotify, przeglądarka).

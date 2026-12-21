@@ -10,10 +10,9 @@ use eframe::egui::{
     self, Align, Color32, FontId, Key, Layout, Modifiers, Pos2, Rect, Response, RichText, Sense, Stroke,
     StrokeKind, Vec2,
 };
-use std::path::PathBuf;
 
 /// Wiersz listy: ikonka albo sam tekst, dopisek po prawej.
-fn item(ui: &mut egui::Ui, icon: Option<(Icon, Color32)>, text: &str, side: &str, selected: bool) -> Response {
+pub(crate) fn item(ui: &mut egui::Ui, icon: Option<(Icon, Color32)>, text: &str, side: &str, selected: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 33.0), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(response.id, response.hovered(), 0.15);
     let painter = ui.painter();
@@ -62,7 +61,7 @@ fn new_chat_button(ui: &mut egui::Ui, selected: bool) -> Response {
 }
 
 /// Nagłówek grupy na liście: nazwa projektu i strzałka zwijania.
-fn group_heading(ui: &mut egui::Ui, name: &str, folded: bool) -> Response {
+pub(crate) fn group_heading(ui: &mut egui::Ui, name: &str, folded: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
     let ink = if response.hovered() { theme::TEXT } else { theme::MUTED };
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
@@ -114,7 +113,7 @@ fn flat_button(ui: &mut egui::Ui, icon: Icon, color: Color32, text: &str) -> Res
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn age(chat: &PastChat) -> String {
+pub(crate) fn age(chat: &PastChat) -> String {
     let secs = chat.at.elapsed().unwrap_or_default().as_secs();
     match secs {
         0..=3599 => format!("{}m", secs / 60),
@@ -180,123 +179,13 @@ impl App {
         }
 
         let height = (ui.available_height() - 38.0).max(60.0);
-        // grupy: projekty z otwartych kart, potem ostatnio używane
-        let mut roots = self.tabs.clone();
-        for root in &self.recent {
-            if !roots.contains(root) {
-                roots.push(root.clone());
-            }
-        }
-        let past = self.past.for_projects(&roots);
-        let mut open: Option<(PathBuf, usize)> = None;
-        let mut close = None;
-        let mut resume = None;
-        let mut fold = None;
-        egui::ScrollArea::vertical().id_salt("chats").max_height(height).auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            for (root, mut past) in roots.iter().zip(past) {
-                let current = *root == self.project.root;
-                let terminals = if current {
-                    Some(&mut self.terminals)
-                } else {
-                    self.parked.iter_mut().find(|p| p.project.root == *root).map(|p| &mut p.terminals)
-                };
-                let count = terminals.as_ref().map_or(0, |t| t.len());
-                // otwarte rozmowy są na górze grupy, nie powtarzamy ich niżej
-                if let Some(list) = &terminals {
-                    past.retain(|c| !list.iter().any(|t| t.holds(&c.id)));
-                }
-                if count == 0 && past.is_empty() {
-                    continue;
-                }
-                let key = root.to_string_lossy().into_owned();
-                let folded = self.settings.collapsed.contains(&key);
-                ui.add_space(10.0);
-                if group_heading(ui, &name_of(root), folded).on_hover_text(&key).clicked() {
-                    fold = Some(key.clone());
-                }
-                if folded {
-                    continue;
-                }
-                for (i, t) in terminals.into_iter().flatten().enumerate() {
-                    // znaczek tylko przy rozmowie, która właśnie pracuje
-                    let dot = t.busy().then_some((Icon::Spark, theme::CHANGED));
-                    let selected = current && !self.home && !self.overview && i == self.active_term;
-                    let label = t.topic.clone().unwrap_or_else(|| t.title.clone());
-                    let row = item(ui, dot, &label, "", selected).on_hover_text(&t.title);
-                    row.context_menu(|ui| {
-                        if ui.button("Zamknij rozmowę").clicked() {
-                            close = Some((root.clone(), i));
-                            ui.close();
-                        }
-                    });
-                    if row.middle_clicked() {
-                        close = Some((root.clone(), i));
-                    } else if row.clicked() {
-                        open = Some((root.clone(), i));
-                    }
-                }
-                // długie grupy pokazują kilka ostatnich
-                let all = egui::Id::NULL.with(("wszystkie", &key));
-                let shown = if ui.data(|d| d.get_temp(all).unwrap_or(false)) { past.len() } else { 6 };
-                let hidden = past.len().saturating_sub(shown);
-                for chat in past.into_iter().take(shown) {
-                    if item(ui, None, &chat.title, &age(&chat), false)
-                        .on_hover_text(format!("{} · kliknij, żeby wznowić\n{}", chat.agent, chat.title))
-                        .clicked()
-                    {
-                        resume = Some((root.clone(), chat));
-                    }
-                }
-                if hidden > 0 && item(ui, None, &format!("Pokaż jeszcze {hidden}"), "", false).clicked() {
-                    ui.data_mut(|d| d.insert_temp(all, true));
-                }
-            }
-        });
+        self.chat_list(ui, height);
         if item(ui, Some((Icon::Gear, theme::MUTED)), "Ustawienia", "", self.show_settings).clicked() {
             self.show_settings = !self.show_settings;
         }
-
-        if let Some(key) = fold {
-            if !self.settings.collapsed.remove(&key) {
-                self.settings.collapsed.insert(key);
-            }
-            self.settings.save();
-        }
-        if let Some((root, i)) = close {
-            if root == self.project.root {
-                if i < self.terminals.len() {
-                    self.terminals.remove(i);
-                    if self.active_term > i {
-                        self.active_term -= 1;
-                    }
-                }
-            } else if let Some(p) = self.parked.iter_mut().find(|p| p.project.root == root)
-                && i < p.terminals.len()
-            {
-                p.terminals.remove(i);
-                p.active_term = p.active_term.min(p.terminals.len().saturating_sub(1));
-            }
-        }
-        if open.is_some() || resume.is_some() {
-            self.show_plugins = false;
-        }
-        if let Some((root, i)) = open {
-            self.open_folder(ui.ctx(), root);
-            self.active_term = i;
-            self.home = false;
-            if let Some(t) = self.terminals.get_mut(i) {
-                t.focus();
-            }
-        }
-        if let Some((root, chat)) = resume {
-            // rozmowa należy do swojego projektu, więc najpierw na niego przechodzimy
-            self.open_folder(ui.ctx(), root);
-            self.resume(ui.ctx(), &chat);
-        }
     }
 
-    fn resume(&mut self, ctx: &egui::Context, chat: &PastChat) {
+    pub(crate) fn resume(&mut self, ctx: &egui::Context, chat: &PastChat) {
         // już otwarta: przełączamy na nią zamiast otwierać kopię
         if let Some(i) = self.terminals.iter().position(|t| t.holds(&chat.id)) {
             self.active_term = i;
@@ -377,7 +266,8 @@ impl App {
                 .inner_margin(egui::Margin::symmetric(12, 10));
             let field = inner.show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                crate::talk_view::paste_image(ui, egui::Id::NULL.with("composer"), &mut self.composer);
+                crate::attach::paste(ui, egui::Id::NULL.with("composer"), &mut self.attachments);
+                crate::attach::pending(ui, &mut self.attachments);
                 // Enter wysyła, Shift+Enter to nowa linia
                 let id = egui::Id::NULL.with("composer");
                 if ui.memory(|m| m.has_focus(id)) {
@@ -409,7 +299,8 @@ impl App {
                         crate::talk_view::permission_menu(ui, &mut self.settings.permission);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        send |= send_button(ui, !self.composer.trim().is_empty()).clicked();
+                        let ready = !self.composer.trim().is_empty() || !self.attachments.is_empty();
+                        send |= send_button(ui, ready).clicked();
                         crate::voice::mic_button(ui, id, &mut self.composer);
                         let used =
                             self.usage.report.lock().unwrap().for_project(&self.project.root, self.agents[self.pick].name);
@@ -430,8 +321,9 @@ impl App {
             ui.ctx().request_repaint();
         }
 
-        if send && !self.composer.trim().is_empty() {
-            let prompt = std::mem::take(&mut self.composer).trim().to_string();
+        if send && (!self.composer.trim().is_empty() || !self.attachments.is_empty()) {
+            let text = std::mem::take(&mut self.composer);
+            let prompt = crate::attach::message(&text, &std::mem::take(&mut self.attachments));
             self.send_new(ui.ctx(), prompt);
         }
     }

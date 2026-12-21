@@ -667,8 +667,9 @@ pub struct Talk {
     pub seats: Vec<Seat>,
     /// Tryb zgód: `manual`, `acceptEdits`, `plan` (te trzy dotyczą Claude'a) albo [`FULL`].
     pub permission: String,
-    /// Tekst w polu pod rozmową.
+    /// Tekst w polu pod rozmową i to, co do niego dołączono.
     pub input: String,
+    pub attachments: Vec<PathBuf>,
     queue: VecDeque<String>,
     pub stage: Stage,
     /// Kto bierze udział w bieżącym etapie.
@@ -706,6 +707,7 @@ impl Talk {
             seats: vec![seat],
             permission: "manual".into(),
             input: String::new(),
+            attachments: Vec::new(),
             queue: VecDeque::new(),
             stage: Stage::Idle,
             active: Vec::new(),
@@ -740,6 +742,13 @@ impl Talk {
         talk.title = saved.title;
         talk.log = saved.log;
         Some(talk)
+    }
+
+    /// Numer czatu i sesje wszystkich modeli.
+    pub fn ids(&self) -> Vec<String> {
+        let mut ids = vec![self.id.clone()];
+        ids.extend(self.seats.iter().filter_map(|s| s.state.lock().unwrap().session.clone()));
+        ids
     }
 
     /// Czy to ta rozmowa: po numerze czatu albo sesji któregoś modelu.

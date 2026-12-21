@@ -52,6 +52,13 @@ impl Session {
         }
     }
 
+    pub fn ids(&self) -> Vec<String> {
+        match &self.body {
+            Body::Talk(t) => t.ids(),
+            Body::Term(_) => Vec::new(),
+        }
+    }
+
     pub fn exited(&mut self) -> bool {
         match &mut self.body {
             Body::Talk(_) => false,

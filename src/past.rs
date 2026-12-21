@@ -18,6 +18,8 @@ pub struct PastChat {
     pub path: PathBuf,
     /// Czat zapisany przez Larp Terminal (z całym zespołem), a nie sama sesja narzędzia.
     pub saved: bool,
+    /// Wszystkie numery tej rozmowy: jej własny i sesje narzędzi.
+    pub ids: Vec<String>,
 }
 
 static PAUSED: AtomicBool = AtomicBool::new(false);
@@ -143,6 +145,7 @@ fn claude_chat(path: &Path) -> Option<PastChat> {
         at: path.metadata().ok()?.modified().ok()?,
         path: path.to_path_buf(),
         saved: false,
+        ids: Vec::new(),
     })
 }
 
@@ -169,7 +172,7 @@ fn codex_chat(path: &Path) -> Option<(PathBuf, PastChat)> {
         }
     }
     let at = path.metadata().ok()?.modified().ok()?;
-    let chat = PastChat { agent: "Codex", id: id?, title: title?, at, path: path.to_path_buf(), saved: false };
+    let chat = PastChat { agent: "Codex", id: id?, title: title?, at, path: path.to_path_buf(), saved: false, ids: Vec::new() };
     Some((cwd?, chat))
 }
 
@@ -226,9 +229,14 @@ fn scan(root: &Path, cache: &mut Cache) -> Vec<PastChat> {
         let Some(agent) = ["Claude Code", "Codex", "OpenCode", "Antigravity"].into_iter().find(|a| *a == saved.leader) else {
             continue;
         };
-        own.push(PastChat { agent, id: saved.id, title: saved.title, at, path, saved: true });
+        let mut ids = vec![saved.id.clone()];
+        ids.extend(saved.sessions.iter().cloned());
+        own.push(PastChat { agent, id: saved.id, title: saved.title, at, path, saved: true, ids });
     }
     chats.retain(|c| !known.contains(&c.id));
+    for chat in &mut chats {
+        chat.ids = vec![chat.id.clone()];
+    }
     chats.extend(own);
     chats.sort_by_key(|c| std::cmp::Reverse(c.at));
     chats.truncate(40);
@@ -292,7 +300,7 @@ fn opencode_chats(root: &Path) -> Vec<PastChat> {
             }
             let title = title_from(serde_json::from_str::<Value>(&first).ok()?["text"].as_str()?)?;
             let at = SystemTime::UNIX_EPOCH + Duration::from_millis(updated.try_into().ok()?);
-            Some(PastChat { agent: "OpenCode", id, title, at, path: database.clone(), saved: false })
+            Some(PastChat { agent: "OpenCode", id, title, at, path: database.clone(), saved: false, ids: Vec::new() })
         })
         .take(20)
         .collect()

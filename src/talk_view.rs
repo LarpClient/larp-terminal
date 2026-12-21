@@ -76,49 +76,6 @@ fn history(ui: &mut egui::Ui, talk: &Talk, width: f32) {
     }
 }
 
-/// Dopisuje do wiadomości ścieżki w cudzysłowach; asystenci otwierają pliki i foldery z dysku.
-pub fn attach(input: &mut String, paths: &[std::path::PathBuf]) {
-    for path in paths {
-        if !input.is_empty() && !input.ends_with(char::is_whitespace) {
-            input.push(' ');
-        }
-        input.push_str(&format!("\"{}\" ", path.display()));
-    }
-}
-
-/// Wklejanie do pola: zrzut ekranu zapisujemy jako plik, a pliki skopiowane w Eksploratorze
-/// dopisujemy jako ścieżki.
-pub fn paste_image(ui: &egui::Ui, field: egui::Id, input: &mut String) {
-    if !ui.memory(|m| m.has_focus(field)) {
-        return;
-    }
-    let (images, paste) = ui.input(|i| {
-        let images: Vec<_> = i
-            .events
-            .iter()
-            .filter_map(|e| if let egui::Event::PasteImage(img) = e { Some(img.clone()) } else { None })
-            .collect();
-        (images, i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))))
-    });
-    if paste {
-        let files = crate::win::clipboard_files();
-        if !files.is_empty() {
-            attach(input, &files);
-        }
-    }
-    for picture in images {
-        let folder = crate::store::dir().with_file_name("paste");
-        let file = folder.join(format!("{}.png", crate::store::new_id()));
-        let bytes: Vec<u8> = picture.pixels().iter().flat_map(|p| p.to_array()).collect();
-        let (w, h) = (picture.width() as u32, picture.height() as u32);
-        let saved = std::fs::create_dir_all(&folder).is_ok()
-            && image::save_buffer(&file, &bytes, w, h, image::ExtendedColorType::Rgba8).is_ok();
-        if saved {
-            attach(input, &[file]);
-        }
-    }
-}
-
 /// Odpowiedzi, które właśnie powstają: jedna na całą szerokość albo kilka kolumn obok siebie.
 fn live(ui: &mut egui::Ui, talk: &Talk, reply: &mut Option<(String, bool)>) {
     ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
@@ -236,7 +193,8 @@ fn composer(ui: &mut egui::Ui, talk: &mut Talk, agents: &[Agent], focus: bool, s
                 .show(ui, |ui| {
                     ui.set_width(width - 30.0);
                     let id = ui.make_persistent_id("reply");
-                    paste_image(ui, id, &mut talk.input);
+                    crate::attach::paste(ui, id, &mut talk.attachments);
+                    crate::attach::pending(ui, &mut talk.attachments);
                     // Enter wysyła, Shift+Enter to nowa linia
                     if ui.memory(|m| m.has_focus(id)) {
                         send = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
@@ -262,7 +220,7 @@ fn composer(ui: &mut egui::Ui, talk: &mut Talk, agents: &[Agent], focus: bool, s
                             if busy {
                                 stop = fx::button(ui, "■  Stop").clicked();
                             }
-                            let ready = !talk.input.trim().is_empty();
+                            let ready = !talk.input.trim().is_empty() || !talk.attachments.is_empty();
                             let label = if busy { "Dodaj do kolejki" } else { "Wyślij  ➤" };
                             let button = ui.add_enabled_ui(ready, |ui| theme::primary(ui, label)).inner;
                             send |= button.clicked();
@@ -276,8 +234,8 @@ fn composer(ui: &mut egui::Ui, talk: &mut Talk, agents: &[Agent], focus: bool, s
     if stop {
         talk.stop();
     }
-    if send && !talk.input.trim().is_empty() {
-        let text = std::mem::take(&mut talk.input).trim().to_string();
+    if send && (!talk.input.trim().is_empty() || !talk.attachments.is_empty()) {
+        let text = crate::attach::message(&std::mem::take(&mut talk.input), &std::mem::take(&mut talk.attachments));
         talk.send(ui.ctx(), text);
     }
 }
@@ -447,8 +405,9 @@ pub fn permission_menu(ui: &mut egui::Ui, current: &mut String) {
 
 fn message(ui: &mut egui::Ui, item: &Item) {
     match item {
-        Item::User(text) => {
+        Item::User(message) => {
             ui.add_space(4.0);
+            let (text, files) = crate::attach::split(message);
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 let bubble = egui::Frame::new()
                     .fill(if theme::solid() { theme::SURFACE } else { theme::card_fill() })
@@ -458,13 +417,23 @@ fn message(ui: &mut egui::Ui, item: &Item) {
                         // dymek tak szeroki jak tekst, najwyżej 80% rozmowy
                         let widest = ui.available_width() * 0.8;
                         let font = FontId::proportional(SIZE);
-                        let needed = ui.fonts_mut(|f| f.layout(text.clone(), font, theme::TEXT, widest).size().x);
-                        ui.set_width(needed.min(widest) + 1.0);
+                        let needed =
+                            ui.fonts_mut(|f| f.layout(text.to_owned(), font, theme::TEXT, widest).size().x);
+                        let room = if files.is_empty() { needed } else { needed.max(320.0) };
+                        ui.set_width(room.min(widest) + 1.0);
                         ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            if !files.is_empty() {
+                                crate::attach::sent(ui, &files);
+                            }
                             ui.add(egui::Label::new(RichText::new(text).size(SIZE)).wrap());
                         });
                     });
                 theme::glass_slab(ui.painter(), bubble.response.rect, 16.0);
+                let copy = egui::Label::new(RichText::new("Kopiuj").size(11.0).color(theme::MUTED));
+                let copy = ui.add(copy.selectable(false).sense(Sense::click()));
+                if copy.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    ui.ctx().copy_text(text.to_string());
+                }
             });
         }
         Item::Speaker { agent, name } => {
