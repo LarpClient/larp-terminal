@@ -135,8 +135,8 @@ pub struct App {
     pick: usize,
     model_filter: String,
     past: past::Past,
-    /// Ostatnio ustawione krycie okna.
-    opacity: u8,
+    /// Ostatnio ustawione rozmycie okna.
+    blur: bool,
     /// Czy już mrugnęliśmy, że któryś asystent czeka na zgodę.
     asked: bool,
     /// Okno schowane do ikonki przy zegarku.
@@ -242,7 +242,7 @@ impl App {
             pick: 0,
             model_filter: String::new(),
             past: past::Past::start(&cc.egui_ctx),
-            opacity: 255,
+            blur: false,
             asked: false,
             hidden: false,
             told_about_tray: false,
@@ -1033,6 +1033,10 @@ fn limits(ui: &mut egui::Ui, report: &Report, agent: &str) {
 
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if theme::clear() {
+            // nic pod spodem: prześwituje pulpit
+            return [0.0; 4];
+        }
         theme::BG.to_normalized_gamma_f32()
     }
 
@@ -1052,16 +1056,13 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let opacity = if matches!(self.settings.background, Background::Lucid | Background::LiquidGlass) {
-            ((1.0 - self.settings.see_through.clamp(0.0, 0.7)) * 255.0) as u8
-        } else {
-            255
-        };
-        // okno potrafi zgubić przezroczystość (np. po powiększeniu), więc pilnujemy jej co klatkę
-        if opacity != 255 || self.opacity != 255 {
-            win::set_opacity(frame, opacity);
-            self.opacity = opacity;
-            ctx.request_repaint_after(Duration::from_millis(500));
+        // bez efektów przezroczystości Windows narysowałby czerń zamiast rozmycia
+        let blur = self.settings.blur != 0
+            && matches!(self.settings.background, Background::Lucid | Background::LiquidGlass)
+            && win::transparency_enabled();
+        if blur != self.blur {
+            win::set_blur(frame, blur);
+            self.blur = blur;
         }
         self.shortcuts(&ctx);
         let screen = ctx.content_rect();
@@ -1188,6 +1189,7 @@ fn main() -> eframe::Result {
             .with_inner_size([1400.0, 850.0])
             .with_min_inner_size([900.0, 560.0])
             .with_decorations(false)
+            .with_transparent(true)
             .with_icon(
                 eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default(),
             )

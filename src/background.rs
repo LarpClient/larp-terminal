@@ -94,19 +94,19 @@ pub fn paint(painter: &Painter, rect: Rect, settings: &Settings, kind: Backgroun
         Background::Plain => {
             painter.rect_filled(rect, 0.0, crate::theme::PANEL);
         }
-        Background::Lucid => {
-            gradient(painter, rect, [rgb((20, 20, 21)), rgb((14, 14, 15)), rgb((10, 10, 11)), rgb((16, 16, 17))]);
-        }
-        Background::LiquidGlass => {
-            // neutralne, bez własnego koloru: barwy daje to, co widać za oknem
-            gradient(painter, rect, [rgb((30, 30, 31)), rgb((17, 17, 18)), rgb((12, 12, 13)), rgb((22, 22, 23))]);
-            let drift = |speed: f32, phase: f32| (t * speed + phase).sin();
-            let spots = [
-                (at(0.2 + 0.1 * drift(0.13, 0.0), 0.15 + 0.1 * drift(0.11, 1.0)), 0.3),
-                (at(0.8 + 0.1 * drift(0.09, 2.0), 0.85 + 0.08 * drift(0.15, 3.0)), 0.28),
-            ];
-            for (center, radius) in spots {
-                blob(painter, center, round(radius), Color32::from_white_alpha(14));
+        Background::Lucid | Background::LiquidGlass => {
+            // cienka, neutralna warstwa: to, co widać za nią, daje okno bez własnego tła
+            let body = ((1.0 - settings.see_through.clamp(0.0, 0.95)) * 255.0) as u8;
+            painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(14, 14, 15, body));
+            if kind == Background::LiquidGlass {
+                let drift = |speed: f32, phase: f32| (t * speed + phase).sin();
+                let spots = [
+                    (at(0.2 + 0.1 * drift(0.13, 0.0), 0.15 + 0.1 * drift(0.11, 1.0)), 0.3),
+                    (at(0.8 + 0.1 * drift(0.09, 2.0), 0.85 + 0.08 * drift(0.15, 3.0)), 0.28),
+                ];
+                for (center, radius) in spots {
+                    blob(painter, center, round(radius), Color32::from_white_alpha(14));
+                }
             }
         }
         Background::Stars => stars::paint(painter, rect, time, settings.star_density, settings.speed),

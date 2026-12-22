@@ -48,7 +48,7 @@ pub fn on_accent() -> Color32 {
 /// Tło "Grafit": jednolite, panele bez przezroczystości.
 pub fn solid() -> bool {
     let now = BACKGROUND.load(Ordering::Relaxed);
-    now == Background::Plain as u8 || now == Background::Lucid as u8
+    now == Background::Plain as u8
 }
 
 /// Płynne szkło: panele są prawie przezroczyste, z jasnymi krawędziami.
@@ -126,9 +126,14 @@ pub fn glass_slab(painter: &egui::Painter, rect: Rect, radius: f32) {
     }
 }
 
+/// Tła, przez które widać pulpit: panele muszą być półprzezroczyste i bez własnego koloru.
+pub fn clear() -> bool {
+    glass() || BACKGROUND.load(Ordering::Relaxed) == Background::Lucid as u8
+}
+
 /// Czy tło widać pod całym oknem.
 fn everywhere() -> bool {
-    !solid() && (glass() || !TOP_ONLY.load(Ordering::Relaxed))
+    !solid() && (clear() || !TOP_ONLY.load(Ordering::Relaxed))
 }
 
 fn see_through(r: u8, g: u8, b: u8, a: u8) -> Color32 {
@@ -139,7 +144,7 @@ pub fn top_fill() -> Color32 {
     if solid() {
         PANEL
     } else {
-        if glass() { see_through(20, 20, 21, 24) } else { see_through(8, 8, 18, 70) }
+        if clear() { see_through(20, 20, 21, 24) } else { see_through(8, 8, 18, 70) }
     }
 }
 
@@ -147,7 +152,7 @@ pub fn panel_fill() -> Color32 {
     if !everywhere() {
         PANEL
     } else {
-        if glass() { see_through(22, 22, 23, 40) } else { see_through(10, 10, 22, 125) }
+        if clear() { see_through(22, 22, 23, 40) } else { see_through(10, 10, 22, 125) }
     }
 }
 
@@ -155,7 +160,7 @@ pub fn main_fill() -> Color32 {
     if !everywhere() {
         BG
     } else {
-        if glass() { see_through(14, 14, 15, 36) } else { see_through(6, 7, 16, 130) }
+        if clear() { see_through(14, 14, 15, 36) } else { see_through(6, 7, 16, 130) }
     }
 }
 
@@ -163,7 +168,7 @@ pub fn card_fill() -> Color32 {
     if solid() {
         SURFACE
     } else {
-        if glass() { see_through(60, 60, 64, 60) } else { see_through(24, 22, 44, 180) }
+        if clear() { see_through(60, 60, 64, 60) } else { see_through(24, 22, 44, 180) }
     }
 }
 

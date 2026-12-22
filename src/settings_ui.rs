@@ -182,13 +182,23 @@ impl App {
         if background::animated(kind) && kind != Background::LiquidGlass {
             ui.add(egui::Slider::new(&mut self.settings.speed, 0.2..=3.0).show_value(false).text("jak szybko się rusza"));
         }
-        if kind == Background::Lucid {
-            ui.add(egui::Slider::new(&mut self.settings.see_through, 0.05..=0.6).show_value(false).text("jak bardzo prześwituje"));
-            ui.label(RichText::new("Przez okno widać pulpit i inne programy.").color(theme::MUTED));
-        } else if kind == Background::LiquidGlass {
-            ui.add(egui::Slider::new(&mut self.settings.see_through, 0.05..=0.6).show_value(false).text("jak bardzo prześwituje"));
-            ui.add(egui::Slider::new(&mut self.settings.speed, 0.2..=3.0).show_value(false).text("jak szybko płynie światło"));
-            ui.label(RichText::new("Widać pulpit za oknem, a panele i przyciski są ze szkła.").color(theme::MUTED));
+        if matches!(kind, Background::Lucid | Background::LiquidGlass) {
+            ui.add(egui::Slider::new(&mut self.settings.see_through, 0.05..=0.95).show_value(false).text("jak bardzo prześwituje"));
+            let mut soft = self.settings.blur != 0;
+            if fx::toggle(ui, &mut soft, "Lekkie rozmycie tła").changed() || soft != (self.settings.blur != 0) {
+                self.settings.blur = u8::from(soft);
+            }
+            if self.settings.blur != 0 && !crate::win::transparency_enabled() {
+                let text = "Rozmycie nie działa: w Windowsie są wyłączone „Efekty przezroczystości”.";
+                ui.label(RichText::new(text).color(theme::CHANGED));
+                if fx::button(ui, "Otwórz ustawienia Windows").clicked() {
+                    let _ = std::process::Command::new("explorer.exe").arg("ms-settings:personalization-colors").spawn();
+                }
+            }
+            if kind == Background::LiquidGlass {
+                ui.add(egui::Slider::new(&mut self.settings.speed, 0.2..=3.0).show_value(false).text("jak szybko płynie światło"));
+            }
+            ui.label(RichText::new("Widać pulpit i inne programy, a napisy zostają ostre.").color(theme::MUTED));
         } else if kind != Background::Plain {
             fx::toggle(ui, &mut self.settings.top_only, "Tło tylko na górnym pasku");
         } else {

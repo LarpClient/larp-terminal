@@ -82,6 +82,8 @@ pub struct Settings {
     pub hidden_chats: std::collections::BTreeSet<String>,
     /// Ile prześwituje przy tle Lucid, 0..1.
     pub see_through: f32,
+    /// Lekkie rozmycie tego, co widać przez okno: 0 = ostre, inne = włączone.
+    pub blur: u8,
     /// Folder projektu -> dodatkowe modele w każdym czacie tego projektu.
     pub teams: std::collections::BTreeMap<String, Vec<Member>>,
     /// Numer wyglądu; starsze ustawienia dostają raz nowy, czarny.
@@ -116,6 +118,7 @@ impl Default for Settings {
             chat_names: Default::default(),
             hidden_chats: Default::default(),
             see_through: 0.22,
+            blur: 1,
             teams: Default::default(),
             look: 1,
             commands: Default::default(),

@@ -1,36 +1,172 @@
-//! Drobiazgi wprost z Windowsa: przezroczystość okna.
+//! Drobiazgi wprost z Windowsa: rozmycie tła i schowek z plikami.
 
 use std::path::PathBuf;
-use windows::Win32::Foundation::{COLORREF, HANDLE, HWND};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use windows::core::{s, w};
+use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH, HBRUSH};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard};
-use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::{DefSubclassProc, DragQueryFileW, SetWindowSubclass, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetLayeredWindowAttributes, GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE,
-    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED,
+    CreateWindowExW, DefWindowProcW, GetWindowRect, IsIconic, IsWindowVisible, RegisterClassW,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, LWA_ALPHA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    WM_WINDOWPOSCHANGED, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-/// Ustawia, jak bardzo okno kryje to, co pod nim (255 = wcale nie prześwituje).
-pub fn set_opacity(window: &impl raw_window_handle::HasWindowHandle, alpha: u8) {
+/// Krycie warstwy z rozmyciem. Windows ma jedną, mocną siłę rozmycia, więc lekkie robimy tak,
+/// że ostry obraz częściowo przez nią przebija.
+const MIST: u8 = 165;
+
+static LAYER: AtomicIsize = AtomicIsize::new(0);
+static WANTED: AtomicBool = AtomicBool::new(false);
+
+/// Lekkie rozmycie tego, co jest za oknem. Robi je osobne, puste okienko trzymane tuż pod programem,
+/// więc widać je też na streamie ekranu. Wołać z wątku okna.
+pub fn set_blur(window: &impl raw_window_handle::HasWindowHandle, on: bool) {
     let Ok(handle) = window.window_handle() else { return };
     let raw_window_handle::RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
-    let hwnd = HWND(handle.hwnd.get() as *mut _);
-    // SAFETY: uchwyt własnego, istniejącego okna.
-    unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let layered = WS_EX_LAYERED.0 as isize;
-        if style & layered == 0 {
-            if alpha == 255 {
-                return;
-            }
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | layered);
-        } else {
-            let (mut now, mut flags) = (0u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS::default());
-            if GetLayeredWindowAttributes(hwnd, None, Some(&mut now), Some(&mut flags)).is_ok() && now == alpha {
-                return;
-            }
+    let main = HWND(handle.hwnd.get() as *mut _);
+    WANTED.store(on, Ordering::Relaxed);
+    if LAYER.load(Ordering::Relaxed) == 0 {
+        if !on {
+            return;
         }
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+        let Some(layer) = create_layer() else { return };
+        LAYER.store(layer.0 as isize, Ordering::Relaxed);
+        // odtąd warstwa sama chodzi za oknem: przesuwanie, rozmiar, minimalizacja, kolejność
+        // SAFETY: okno jest nasze i jesteśmy w jego wątku.
+        unsafe {
+            let _ = SetWindowSubclass(main, Some(follow), 1, 0);
+        }
     }
+    place(main);
+}
+
+unsafe extern "system" fn follow(window: HWND, message: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+    // SAFETY: przekazujemy komunikat dalej bez zmian.
+    let result = unsafe { DefSubclassProc(window, message, w, l) };
+    if message == WM_WINDOWPOSCHANGED {
+        place(window);
+    }
+    result
+}
+
+/// Ustawia warstwę dokładnie pod oknem albo ją chowa.
+fn place(main: HWND) {
+    let layer = HWND(LAYER.load(Ordering::Relaxed) as *mut _);
+    if layer.0.is_null() {
+        return;
+    }
+    // SAFETY: oba okna są nasze; czytamy prostokąt do bufora właściwego rozmiaru.
+    unsafe {
+        if !WANTED.load(Ordering::Relaxed) || !IsWindowVisible(main).as_bool() || IsIconic(main).as_bool() {
+            let _ = ShowWindow(layer, SW_HIDE);
+            return;
+        }
+        let mut r = RECT::default();
+        // widoczny obrys, bez niewidzialnych ramek, które Windows dolicza przy powiększeniu
+        let size = std::mem::size_of::<RECT>() as u32;
+        if DwmGetWindowAttribute(main, DWMWA_EXTENDED_FRAME_BOUNDS, (&raw mut r).cast(), size).is_err() {
+            let _ = GetWindowRect(main, &mut r);
+        }
+        let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        let _ = SetWindowPos(layer, Some(main), r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+    }
+}
+
+fn create_layer() -> Option<HWND> {
+    #[repr(C)]
+    struct Accent {
+        state: u32,
+        flags: u32,
+        tint: u32,
+        animation: u32,
+    }
+    #[repr(C)]
+    struct Data {
+        attribute: u32,
+        data: *mut Accent,
+        size: usize,
+    }
+    type Set = unsafe extern "system" fn(HWND, *mut Data) -> i32;
+    const WCA_ACCENT_POLICY: u32 = 19;
+    const BLUR_BEHIND: u32 = 3;
+    // SAFETY: rejestrujemy własną klasę i puste okno; funkcja z user32 ma zgodną sygnaturę.
+    unsafe {
+        let module = GetModuleHandleW(None).ok()?;
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(plain),
+            hInstance: module.into(),
+            lpszClassName: w!("LarpTerminalBlur"),
+            // czarne tło: tam Windows pokazuje rozmycie
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        let style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+        let layer = CreateWindowExW(
+            style,
+            w!("LarpTerminalBlur"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(module.into()),
+            None,
+        )
+        .ok()?;
+        let _ = SetLayeredWindowAttributes(layer, COLORREF(0), MIST, LWA_ALPHA);
+        // funkcja bez oficjalnego opisu, więc bierzemy ją w trakcie działania
+        let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
+        let address = GetProcAddress(user32, s!("SetWindowCompositionAttribute"))?;
+        let set: Set = std::mem::transmute(address);
+        let mut accent = Accent { state: BLUR_BEHIND, flags: 0, tint: 0, animation: 0 };
+        let mut data = Data { attribute: WCA_ACCENT_POLICY, data: &mut accent, size: std::mem::size_of::<Accent>() };
+        set(layer, &mut data);
+        Some(layer)
+    }
+}
+
+unsafe extern "system" fn plain(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // SAFETY: zwykłe okno bez własnej obsługi.
+    unsafe { DefWindowProcW(window, message, w, l) }
+}
+
+/// Czy w Windowsie są włączone „Efekty przezroczystości”. Bez nich system zamiast rozmycia rysuje czerń.
+pub fn transparency_enabled() -> bool {
+    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if let Some((at, on)) = *last
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        return on;
+    }
+    let mut value = 1u32;
+    let mut size = 4u32;
+    // SAFETY: czytamy jedną liczbę do bufora o podanym rozmiarze.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&mut size),
+        )
+    };
+    let on = read.is_err() || value != 0;
+    *last = Some((Instant::now(), on));
+    on
 }
 
 /// Pliki i foldery skopiowane w Eksploratorze (Ctrl+C na plikach); pusto, gdy w schowku jest co innego.
