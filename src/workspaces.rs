@@ -77,6 +77,9 @@ impl App {
             t.focus();
         }
         self.confirm_revert = None;
+        self.find = None;
+        self.closing = None;
+        self.commit_text.clear();
         self.home = self.terminals.is_empty();
         self.status = format!("Projekt: {}", name_of(&self.project.root));
     }

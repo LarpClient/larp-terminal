@@ -103,10 +103,23 @@ impl App {
                             }
                         });
                     });
+                    section(ui, "EDYTOR KODU", |ui| {
+                        ui.horizontal(|ui| {
+                            if fx::button(ui, "A−").clicked() {
+                                self.settings.font_size = (self.settings.font_size - 1.0).max(9.0);
+                            }
+                            ui.label(format!("{:.0} pt", self.settings.font_size));
+                            if fx::button(ui, "A+").clicked() {
+                                self.settings.font_size = (self.settings.font_size + 1.0).min(24.0);
+                            }
+                        });
+                        fx::toggle(ui, &mut self.settings.word_wrap, "Zawijaj długie linie (Alt+Z)");
+                        fx::toggle(ui, &mut self.settings.autosave, "Zapisuj pliki same");
+                    });
                     section(ui, "O PROGRAMIE", crate::update::about);
                     section(ui, "CO POKAZYWAĆ", |ui| {
-                        fx::toggle(ui, &mut self.show_nav, "Lista rozmów");
-                        fx::toggle(ui, &mut self.show_side, "Panel plików");
+                        fx::toggle(ui, &mut self.show_side, "Pasek boczny");
+                        fx::toggle(ui, &mut self.show_chat, "Czat obok kodu");
                         fx::toggle(ui, &mut self.settings.show_media, "Pasek muzyki");
                         fx::toggle(ui, &mut self.settings.check_updates, "Sprawdzaj aktualizacje");
                         fx::toggle(ui, &mut self.settings.close_to_tray, "Po zamknięciu działaj dalej przy zegarku");

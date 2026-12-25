@@ -29,7 +29,11 @@
 - **Działa w tle:** krzyżyk chowa program do ikonki przy zegarku, a gdy asystent skończy albo czeka na zgodę, dostajesz powiadomienie Windows (można wyłączyć w Ustawieniach).
 - **Pluginy:** strona z serwerami MCP (Figma, Context7, Notion, Playwright i inne), dodawanymi jednym kliknięciem do Claude Code, Codexa, OpenCode i Antigravity.
 - **Katalogi:** rozmowy można układać we własne katalogi, a pod prawym przyciskiem zmienić nazwę, przenieść albo usunąć.
-- **Edytor i pliki:** panel z prawej strony, drzewo z kolorami typów, wyszukiwanie (`Ctrl+K` pliki, `Ctrl+F` tekst), menu pod prawym przyciskiem.
+- **Układ jak w IDE:** pasek ikon, drzewo plików po lewej, kod w kartach na środku i zwykły czat po prawej (bez terminala).
+- **Edytor:** szybkie kolorowanie składni, znajdź i zamień, auto-wcięcia, komentowanie, przenoszenie linii, spis funkcji, podgląd Markdowna i zdjęć, automatyczny zapis.
+- **Szukanie i polecenia:** `Ctrl+P` pliki i polecenia, `Ctrl+Shift+F` tekst we wszystkich plikach.
+- **Git:** gałąź, oznaczenia zmienionych plików w drzewie i zapisanie wersji (commit) jednym przyciskiem.
+- **Zapytaj AI:** zaznaczony kod trafia do czatu (`Ctrl+L`).
 - **Wygląd:** tła (także przezroczyste Lucid i Liquid Glass, gwiazdy, zorza albo własne zdjęcie), animacje przycisków, kolor motywu.
 - **Muzyka:** pasek „co teraz leci” z przewijaniem utworów (Larpify, Spotify, przeglądarka).
 

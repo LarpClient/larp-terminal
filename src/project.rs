@@ -38,6 +38,7 @@ pub struct Project {
     opened: std::time::SystemTime,
     /// Dysk albo katalog domowy: nie śledzimy podfolderów.
     pub huge: bool,
+    pub git: crate::git::Git,
 }
 
 impl Project {
@@ -75,7 +76,7 @@ impl Project {
             let mode = if huge { RecursiveMode::NonRecursive } else { RecursiveMode::Recursive };
             let _ = w.watch(&root, mode);
         }
-        Self { root, baseline, changed: BTreeSet::new(), events: rx, _watcher: watcher, opened, huge }
+        Self { root, baseline, changed: BTreeSet::new(), events: rx, _watcher: watcher, opened, huge, git: Default::default() }
     }
 
     /// Ścieżki, które faktycznie zmieniły treść od ostatniej klatki.

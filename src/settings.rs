@@ -89,6 +89,11 @@ pub struct Settings {
     /// Numer wyglądu; starsze ustawienia dostają raz nowy, czarny.
     #[serde(default)]
     pub look: u8,
+    /// Wielkość liter w edytorze.
+    pub font_size: f32,
+    pub word_wrap: bool,
+    /// Zapisywanie plików samo, chwilę po pisaniu.
+    pub autosave: bool,
     /// Folder projektu -> [polecenie budowania, polecenie uruchamiania].
     pub commands: std::collections::BTreeMap<String, [String; 2]>,
 }
@@ -122,6 +127,9 @@ impl Default for Settings {
             teams: Default::default(),
             look: 1,
             commands: Default::default(),
+            font_size: 13.5,
+            word_wrap: false,
+            autosave: false,
         }
     }
 }

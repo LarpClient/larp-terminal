@@ -9,10 +9,15 @@ mod background;
 mod build;
 mod chat;
 mod chats;
+mod edit;
 mod editor;
 mod fx;
 mod files;
+mod git;
+mod highlight;
+mod ide;
 mod media;
+mod palette;
 mod past;
 mod picker;
 mod plugins;
@@ -39,11 +44,11 @@ mod workspaces;
 
 use agents::Agent;
 use auth::Auth;
-use eframe::egui::{self, Key, Modifiers, RichText};
-use editor::{code_view, diff_view, Document};
+use eframe::egui::{self, Key, RichText};
+use editor::{Document, Find};
 use media::Media;
 use project::{diff, read_text, Project};
-use search::{Mode, Outcome, Search};
+use search::SearchPanel;
 use session::{Body, Session};
 use settings::{Background, Settings};
 use usage::{short, Report, Usage};
@@ -111,20 +116,36 @@ pub struct App {
     pub quiet: Vec<(PathBuf, Instant)>,
     /// Rozwinięte foldery w drzewie.
     pub expanded: HashSet<PathBuf>,
-    pub side_tab: sidebar::Tab,
+    /// Co pokazuje lewy panel.
+    pub side: sidebar::Side,
     pub history: Vec<Change>,
     /// Ostatnio widziana treść, żeby historia liczyła tylko nowy krok.
     last_seen: HashMap<PathBuf, String>,
-    search: Option<Search>,
+    search: SearchPanel,
+    /// Okienko szybkiego otwierania i poleceń.
+    palette: Option<palette::Palette>,
+    find: Option<Find>,
+    /// Opis wersji wpisywany przed commitem.
+    commit_text: String,
+    /// Karta z niezapisanymi zmianami, o którą pytamy przy zamykaniu.
+    closing: Option<PathBuf>,
+    /// Aktywna karta z poprzedniej klatki, żeby przewinąć do nowej.
+    tab_seen: Option<PathBuf>,
+    /// Plik, do którego ostatnio rozwinęliśmy drzewo.
+    revealed: Option<PathBuf>,
+    /// Ostatnio otwierane pliki, najnowszy pierwszy.
+    opened: Vec<PathBuf>,
     media: Media,
     recent: Vec<PathBuf>,
     confirm_revert: Option<PathBuf>,
     /// Okienko "na pewno zamknąć?" i zgoda użytkownika.
     asking_to_quit: bool,
     quit_allowed: bool,
-    /// Lewy pasek z rozmowami i prawy panel z plikami.
-    show_nav: bool,
+    /// Lewy panel (pliki, szukanie…) i czat obok kodu.
     show_side: bool,
+    show_chat: bool,
+    /// Czat zajmuje środek, choć są otwarte pliki.
+    chat_wide: bool,
     /// Ekran nowej rozmowy zamiast otwartej.
     home: bool,
     composer: String,
@@ -224,17 +245,25 @@ impl App {
             quiet: Vec::new(),
             status: "Gotowe.".into(),
             expanded: HashSet::new(),
-            side_tab: sidebar::Tab::Files,
+            side: sidebar::Side::Files,
             history: Vec::new(),
             last_seen: HashMap::new(),
-            search: None,
+            search: Default::default(),
+            palette: None,
+            find: None,
+            commit_text: String::new(),
+            closing: None,
+            tab_seen: None,
+            revealed: None,
+            opened: Vec::new(),
             media: Media::start(&cc.egui_ctx),
             recent: load_recent(),
             confirm_revert: None,
             asking_to_quit: false,
             quit_allowed: false,
-            show_nav: true,
-            show_side: false,
+                        show_side: true,
+            show_chat: true,
+            chat_wide: false,
             home: true,
             composer: String::new(),
             attachments: Vec::new(),
@@ -266,39 +295,32 @@ impl App {
     }
 
     pub fn open_file(&mut self, path: &Path) {
-        self.show_side = true;
+        self.show_plugins = false;
+        self.overview = false;
+        self.chat_wide = false;
         if let Some(i) = self.docs.iter().position(|d| d.path == path) {
             self.active = i;
+            self.remember_opened(path);
             return;
         }
         let changed = self.project.changed.contains(path);
-        let deleted = changed && !path.exists();
-        let raw = if deleted { Some(String::new()) } else { read_text(path) };
-        let Some(raw) = raw else {
-            self.status = format!("Nie pokażę {}: binarny albo za duży.", name_of(path));
-            return;
+        let deleted = !path.exists();
+        let doc = if editor::is_picture(path) && !deleted {
+            Document::picture(path.to_path_buf())
+        } else {
+            let raw = if deleted { Some(String::new()) } else { read_text(path) };
+            let Some(raw) = raw else {
+                self.status = format!("Nie pokażę {}: binarny albo za duży.", name_of(path));
+                return;
+            };
+            let base = if changed { self.project.old_text(path) } else { raw.clone() };
+            let mut doc = Document::new(path.to_path_buf(), &raw, &base, deleted);
+            doc.show_diff = deleted;
+            doc
         };
-        let base = if changed { self.project.old_text(path) } else { raw.clone() };
-        let mut doc = Document::new(path.to_path_buf(), &raw, &base, deleted);
-        doc.show_diff = deleted;
         self.docs.push(doc);
         self.active = self.docs.len() - 1;
-    }
-
-    fn save(&mut self) {
-        let Some(doc) = self.docs.get_mut(self.active) else { return };
-        if doc.deleted {
-            return;
-        }
-        let out = if doc.crlf { doc.text.replace('\n', "\r\n") } else { doc.text.clone() };
-        match std::fs::write(&doc.path, out) {
-            Ok(()) => {
-                doc.saved = doc.text.clone();
-                doc.conflict = false;
-                self.status = format!("Zapisano {}", name_of(&doc.path));
-            }
-            Err(e) => self.status = format!("Błąd zapisu: {e}"),
-        }
+        self.remember_opened(path);
     }
 
     /// Przywraca plik do wersji sprzed zmian.
@@ -318,12 +340,23 @@ impl App {
     }
 
     fn apply_disk_changes(&mut self) {
-        for path in self.project.poll() {
+        let changed = self.project.poll();
+        if !changed.is_empty() {
+            self.project.git.stale();
+        }
+        for path in changed {
             if self.quiet.iter().any(|(p, at)| at.elapsed() < Duration::from_secs(3) && path.starts_with(p)) {
                 self.project.accept(&path);
                 continue;
             }
             let deleted = !path.exists();
+            if !deleted && editor::is_picture(&path) {
+                // otwarte zdjęcie wczyta się od nowa
+                if let Some(doc) = self.docs.iter_mut().find(|d| d.path == path) {
+                    doc.picture = Some(editor::Picture::Pending);
+                }
+                continue;
+            }
             let Some(raw) = (if deleted { Some(String::new()) } else { read_text(&path) }) else { continue };
             let text = raw.replace("\r\n", "\n");
             let base = self.project.old_text(&path);
@@ -352,14 +385,18 @@ impl App {
                     doc.conflict = true;
                     continue;
                 }
-                let show = doc.show_diff;
+                let (show, preview, version) = (doc.show_diff, doc.preview, doc.version);
                 *doc = Document::new(path.clone(), &raw, &base, deleted);
-                doc.show_diff = show || self.settings.follow;
+                doc.show_diff = show || (self.settings.follow && !preview);
+                doc.preview = preview;
+                doc.version = version + 1;
             }
+            // szeroki czat, przegląd i pluginy to świadomy wybór: nie wyrywamy z nich
+            let busy = busy || self.chat_wide || self.overview || self.show_plugins;
             if self.settings.follow && !busy {
                 self.open_file(&path);
                 if let Some(doc) = self.docs.get_mut(self.active) {
-                    doc.show_diff = true;
+                    doc.show_diff = !doc.preview;
                 }
             }
         }
@@ -468,41 +505,6 @@ impl App {
     pub fn pick_folder(&mut self, ctx: &egui::Context) {
         if let Some(dir) = rfd::FileDialog::new().set_directory(&self.project.root).pick_folder() {
             self.open_folder(ctx, dir);
-        }
-    }
-
-    pub fn open_search(&mut self, mode: Mode) {
-        self.search = Some(Search::new(&self.project.root, mode));
-    }
-
-    fn shortcuts(&mut self, ctx: &egui::Context) {
-        // zabieramy skróty zanim trafią do terminala
-        let (text, files) = ctx.input_mut(|i| {
-            (
-                i.consume_key(Modifiers::COMMAND, Key::F),
-                i.consume_key(Modifiers::COMMAND, Key::K),
-            )
-        });
-        if text {
-            self.open_search(Mode::Text);
-        } else if files {
-            self.open_search(Mode::Files);
-        }
-    }
-
-    fn search_window(&mut self, ctx: &egui::Context) {
-        let Some(search) = &mut self.search else { return };
-        match search.ui(ctx, &self.project.root) {
-            Outcome::Keep => {}
-            Outcome::Close => self.search = None,
-            Outcome::Open(path, line) => {
-                self.search = None;
-                self.open_file(&path);
-                if let (Some(line), Some(doc)) = (line, self.docs.get_mut(self.active)) {
-                    doc.show_diff = false;
-                    doc.jump = Some(line);
-                }
-            }
         }
     }
 
@@ -657,168 +659,6 @@ impl App {
             });
         // przycisk w środku (np. „Zaloguj”) sam zamyka okno
         self.show_usage &= open;
-    }
-
-    fn bottom_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            if self.settings.show_media {
-                let track = self.media.track.lock().unwrap().clone();
-                match track {
-                    Some(t) => {
-                        if theme::media_button(ui, -1).on_hover_text("Poprzedni").clicked() {
-                            self.media.send(media::Command::Previous);
-                        }
-                        if theme::media_button(ui, if t.playing { 0 } else { 1 }).on_hover_text("Graj / pauza").clicked() {
-                            self.media.send(media::Command::Toggle);
-                        }
-                        if theme::media_button(ui, 2).on_hover_text("Następny").clicked() {
-                            self.media.send(media::Command::Next);
-                        }
-                        ui.add_space(6.0);
-                        let short: String = t.title.chars().take(60).collect();
-                        ui.label(RichText::new(short).strong());
-                        let artist: String = t.artist.chars().take(40).collect();
-                        ui.label(RichText::new(artist).color(theme::MUTED));
-                        ui.label(RichText::new(&t.app).size(11.5).color(theme::ADDED));
-                        if let Some(p) = t.progress {
-                            let (rect, _) = ui.allocate_exact_size(egui::vec2(110.0, 4.0), egui::Sense::hover());
-                            ui.painter().rect_filled(rect, 2.0, theme::BORDER);
-                            let mut done = rect;
-                            done.set_width(rect.width() * p);
-                            ui.painter().rect_filled(done, 2.0, theme::TEXT);
-                        }
-                    }
-                    None => {
-                        ui.label(RichText::new("Nic teraz nie leci").color(theme::MUTED));
-                    }
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(&self.status).size(12.0).color(theme::MUTED));
-            });
-        });
-    }
-
-    fn editor(&mut self, ui: &mut egui::Ui) {
-        if self.docs.is_empty() {
-            return;
-        }
-        self.active = self.active.min(self.docs.len() - 1);
-        let mut close = None;
-        ui.horizontal_wrapped(|ui| {
-            for (i, d) in self.docs.iter().enumerate() {
-                let (color, _) = theme::file_style(&name_of(&d.path));
-                let mark = if d.dirty() { "  ●" } else { "" };
-                let title = RichText::new(format!("{}{mark}", name_of(&d.path))).color(color);
-                let tab = ui.selectable_label(i == self.active, title);
-                if tab.clicked() {
-                    self.active = i;
-                }
-                let x = ui.add(egui::Button::new(RichText::new("×").color(theme::MUTED)).frame(false));
-                if tab.middle_clicked() || x.clicked() {
-                    close = Some(i);
-                }
-                ui.add_space(6.0);
-            }
-        });
-        if let Some(i) = close {
-            if self.docs[i].dirty() {
-                self.active = i;
-                self.status = "Najpierw zapisz (Ctrl+S).".into();
-            } else {
-                self.docs.remove(i);
-                if self.active > i {
-                    self.active -= 1;
-                }
-                return;
-            }
-        }
-        self.toolbar(ui);
-        ui.separator();
-        let Some(doc) = self.docs.get_mut(self.active) else { return };
-        if doc.show_diff || doc.deleted {
-            diff_view(ui, doc);
-        } else {
-            code_view(ui, doc);
-        }
-    }
-
-    fn toolbar(&mut self, ui: &mut egui::Ui) {
-        let path = self.docs[self.active].path.clone();
-        let changed = self.project.changed.contains(&path);
-        let can_revert = changed && self.project.has_baseline(&path);
-        let has_terminal = !self.terminals.is_empty();
-        let (mut save, mut accept, mut revert, mut send) = (false, false, false, false);
-        ui.horizontal_wrapped(|ui| {
-            let confirm = self.confirm_revert.as_ref() == Some(&path);
-            let doc = &mut self.docs[self.active];
-            if doc.dirty() {
-                save = theme::primary(ui, "Zapisz").on_hover_text("Ctrl+S").clicked();
-            }
-            if !doc.deleted {
-                fx::segmented(ui, &mut doc.show_diff, &[(false, "Plik".into()), (true, "Co się zmieniło".into())]);
-            }
-            let (added, removed) = doc.counts();
-            if added + removed > 0 {
-                ui.label(RichText::new(format!("+{added} dodane")).color(theme::ADDED));
-                ui.label(RichText::new(format!("−{removed} usunięte")).color(theme::REMOVED));
-                if doc.show_diff && fx::button(ui, "Następna zmiana").clicked() {
-                    let hunks = doc.hunks();
-                    let id = ui.scope_id().with(("hunk", &doc.path));
-                    let next = ui.data_mut(|d| {
-                        let n = d.get_temp_mut_or_default::<usize>(id);
-                        *n += 1;
-                        *n
-                    });
-                    doc.diff_jump = hunks.get(next % hunks.len().max(1)).copied();
-                }
-            }
-            if changed && fx::button(ui, "Zatwierdź").on_hover_text("Zostaw zmiany i przestań je podświetlać").clicked() {
-                accept = true;
-            }
-            if can_revert {
-                let label = if confirm { "Na pewno cofnąć?" } else { "Cofnij zmiany" };
-                if fx::button(ui, RichText::new(label).color(theme::REMOVED)).clicked() {
-                    if confirm {
-                        revert = true;
-                    } else {
-                        self.confirm_revert = Some(path.clone());
-                    }
-                }
-            }
-            if has_terminal && fx::button(ui, "Wyślij do asystenta").on_hover_text("Dopisuje ścieżkę pliku do wiadomości").clicked() {
-                send = true;
-            }
-            if doc.conflict {
-                ui.colored_label(theme::CHANGED, "Plik zmienił się na dysku!");
-                if fx::button(ui, "Wczytaj nową wersję").clicked()
-                    && let Some(raw) = read_text(&path) {
-                        *doc = Document::new(path.clone(), &raw, &doc.base, false);
-                    }
-            }
-            if doc.deleted {
-                ui.colored_label(theme::REMOVED, "Ten plik został usunięty.");
-            }
-        });
-        if save || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
-            self.save();
-        }
-        if accept {
-            self.project.accept(&path);
-            let d = &mut self.docs[self.active];
-            d.base = d.saved.clone();
-            d.refresh_diff();
-        }
-        if revert {
-            self.confirm_revert = None;
-            self.revert(&path);
-        }
-        if send {
-            let rel = path.strip_prefix(&self.project.root).unwrap_or(&path).to_string_lossy().into_owned();
-            if let Some(t) = self.terminals.get_mut(self.active_term) {
-                t.type_text(&format!("\"{rel}\" "));
-            }
-        }
     }
 
     /// Pliki i foldery przeciągnięte na okno trafiają do pola aktywnej rozmowy.
@@ -1043,6 +883,7 @@ impl eframe::App for App {
     /// Wszystko, co musi iść dalej, gdy okno jest schowane.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_disk_changes();
+        self.autosave(ctx);
         self.check_finished(ctx);
         self.update_quit(ctx);
         self.window_life(ctx);
@@ -1068,20 +909,22 @@ impl eframe::App for App {
         let screen = ctx.content_rect();
         let width = screen.width();
         let top = egui::Frame::new().fill(theme::top_fill()).inner_margin(egui::Margin::symmetric(12, 8));
-        let bar = egui::Frame::new().fill(theme::panel_fill()).inner_margin(egui::Margin::symmetric(14, 5));
+        let bar = egui::Frame::new().fill(theme::panel_fill()).inner_margin(egui::Margin::symmetric(12, 2));
         let pane = |fill| {
             egui::Frame::new()
                 .fill(fill)
                 .stroke((1.0, theme::edge()))
                 .corner_radius(14.0)
-                .outer_margin(4.0)
-                .inner_margin(12.0)
+                .outer_margin(3.0)
+                .inner_margin(10.0)
         };
         let mut side = pane(theme::panel_fill());
+        let mut rail = pane(theme::panel_fill()).inner_margin(egui::Margin::symmetric(2, 6));
         let main = pane(theme::main_fill());
-        // w czarnym motywie pasek boczny zlewa się z ramą okna, a kartą jest tylko środek
+        // w czarnym motywie boki zlewają się z ramą okna, a kartą jest tylko środek
         if theme::solid() {
             side = side.stroke(egui::Stroke::NONE);
+            rail = rail.stroke(egui::Stroke::NONE);
         }
         // tło pod panelami
         let kind = self.settings.background;
@@ -1102,32 +945,39 @@ impl eframe::App for App {
 
         let strip = egui::Panel::top("top").frame(top).show_separator_line(false).show(ui, |ui| self.top_bar(ui));
         theme::glass_slab(ui.painter(), strip.response.rect.shrink(3.0), 16.0);
-        egui::Panel::bottom("media").frame(bar).show_separator_line(false).show(ui, |ui| self.bottom_bar(ui));
+        egui::Panel::bottom("status").frame(bar).show_separator_line(false).show(ui, |ui| self.status_bar(ui));
+        let icons = egui::Panel::left("rail")
+            .frame(rail)
+            .show_separator_line(false)
+            .resizable(false)
+            .exact_size(66.0)
+            .show(ui, |ui| self.rail(ui));
+        theme::glass_slab(ui.painter(), icons.response.rect.shrink(3.0), 18.0);
 
         if self.overview {
             egui::CentralPanel::default().frame(main).show(ui, |ui| self.overview_panel(ui));
         } else {
-            if self.show_nav {
-                let nav = egui::Panel::left("nav")
-                    .frame(side)
-                    .show_separator_line(false)
-                    .resizable(true)
-                    .default_size(250.0)
-                    .size_range(190.0..=(width * 0.3).max(250.0))
-                    .show(ui, |ui| self.nav_panel(ui));
-                theme::glass_slab(ui.painter(), nav.response.rect.shrink(4.0), 20.0);
-            }
             if self.show_side {
-                // z otwartym plikiem panel jest szerszy niż z samym drzewem
-                let (id, size) = if self.docs.is_empty() { ("side-tree", 300.0) } else { ("side-file", width * 0.46) };
-                let files = egui::Panel::right(id)
+                let nav = egui::Panel::left("side")
                     .frame(side)
                     .show_separator_line(false)
                     .resizable(true)
-                    .default_size(size)
-                    .size_range(240.0..=(width * 0.65).max(size))
-                    .show(ui, |ui| self.side_panel(ui));
-                theme::glass_slab(ui.painter(), files.response.rect.shrink(4.0), 20.0);
+                    .default_size(260.0)
+                    .size_range(200.0..=(width * 0.3).max(260.0))
+                    .show(ui, |ui| self.sidebar(ui));
+                theme::glass_slab(ui.painter(), nav.response.rect.shrink(3.0), 18.0);
+            }
+            // z otwartym plikiem czat stoi z boku, bez plików zajmuje środek
+            let editing = !self.docs.is_empty() && !self.chat_wide && !self.show_plugins;
+            if editing && self.show_chat {
+                let chat = egui::Panel::right("chat")
+                    .frame(side)
+                    .show_separator_line(false)
+                    .resizable(true)
+                    .default_size((width * 0.3).clamp(320.0, 520.0))
+                    .size_range(300.0..=(width * 0.55).max(320.0))
+                    .show(ui, |ui| self.chat_pane(ui));
+                theme::glass_slab(ui.painter(), chat.response.rect.shrink(3.0), 18.0);
             }
             let middle = egui::CentralPanel::default().frame(main).show(ui, |ui| {
                 if self.build.open {
@@ -1140,16 +990,18 @@ impl eframe::App for App {
                 }
                 if self.show_plugins {
                     self.plugins_page(ui);
-                } else if self.home || self.terminals.is_empty() {
-                    self.home_view(ui);
+                } else if editing {
+                    self.editor_area(ui);
                 } else {
-                    self.chat_view(ui);
+                    self.chat_body(ui);
                 }
             });
-            theme::glass_slab(ui.painter(), middle.response.rect.shrink(4.0), 20.0);
+            theme::glass_slab(ui.painter(), middle.response.rect.shrink(3.0), 18.0);
         }
 
-        self.search_window(&ctx);
+        self.poll_git(&ctx);
+        self.palette_window(&ctx);
+        self.close_window(&ctx);
         self.settings_window(&ctx);
         self.usage_window(&ctx);
         self.new_project_window(&ctx);

@@ -14,15 +14,18 @@ pub enum Action {
     CopyPath,
     Rename,
     Delete,
+    NewFile,
+    NewFolder,
 }
 
 pub enum Dialog {
+    New { dir: PathBuf, name: String, folder: bool },
     Rename { path: PathBuf, name: String },
     Delete { path: PathBuf },
 }
 
 /// Wywoływane na wierszu drzewa; wynik trafia do `out`.
-pub fn menu(response: &egui::Response, path: &Path, can_paste: bool, out: &mut Option<(Action, PathBuf)>) {
+pub fn menu(response: &egui::Response, path: &Path, folder: bool, can_paste: bool, out: &mut Option<(Action, PathBuf)>) {
     response.context_menu(|ui| {
         ui.set_min_width(210.0);
         let mut pick = |ui: &mut egui::Ui, label: &str, action: Action| {
@@ -31,6 +34,10 @@ pub fn menu(response: &egui::Response, path: &Path, can_paste: bool, out: &mut O
                 ui.close();
             }
         };
+        if folder {
+            pick(ui, "Nowy plik…", Action::NewFile);
+            pick(ui, "Nowy folder…", Action::NewFolder);
+        }
         pick(ui, "Pokaż w Eksploratorze", Action::Reveal);
         pick(ui, "Kopiuj", Action::Copy);
         pick(ui, "Wytnij", Action::Cut);
@@ -111,11 +118,45 @@ pub fn paste(from: &Path, dir: &Path, cut: bool) -> Result<PathBuf, String> {
     Ok(to)
 }
 
+/// Nowy pusty plik albo folder; `name` może mieć podfoldery. Nic nie nadpisuje.
+pub fn create(dir: &Path, name: &str, folder: bool) -> Result<PathBuf, String> {
+    let name = name.trim();
+    let parts: Vec<&str> = name.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    let bad = parts.is_empty()
+        || parts.iter().any(|p| *p == ".." || *p == "." || p.contains([':', '*', '?', '"', '<', '>', '|']));
+    if bad {
+        return Err("Ta nazwa ma niedozwolone znaki.".into());
+    }
+    let mut path = dir.to_path_buf();
+    path.extend(&parts);
+    if path.exists() {
+        return Err(format!("{} już istnieje.", name_of(&path)));
+    }
+    let made = if folder {
+        std::fs::create_dir_all(&path)
+    } else {
+        path.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::File::create_new(&path).map(drop))
+    };
+    made.map(|()| path).map_err(|e| format!("Nie udało się utworzyć: {e}"))
+}
+
 impl App {
     /// Zmiany zrobione ręcznie nie mają wyglądać jak praca asystenta.
     fn quiet(&mut self, path: &Path) {
         self.quiet.retain(|(_, at)| at.elapsed().as_secs() < 3);
         self.quiet.push((path.to_path_buf(), Instant::now()));
+    }
+
+    /// Otwarte karty idą za plikiem pod nową nazwę, razem z niezapisanym tekstem.
+    fn moved(&mut self, from: &Path, to: &Path) {
+        for doc in &mut self.docs {
+            if let Ok(rest) = doc.path.strip_prefix(from) {
+                doc.path = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
+                doc.symbols = crate::edit::symbols(&doc.text, &doc.extension());
+            }
+        }
     }
 
     fn close_under(&mut self, path: &Path) {
@@ -146,7 +187,7 @@ impl App {
                     Ok(to) => {
                         self.quiet(&to);
                         if cut {
-                            self.close_under(&from);
+                            self.moved(&from, &to);
                             self.clipboard = None;
                         }
                         self.expanded.insert(dir);
@@ -164,6 +205,10 @@ impl App {
                 self.file_dialog = Some(Dialog::Rename { path, name });
             }
             Action::Delete => self.file_dialog = Some(Dialog::Delete { path }),
+            Action::NewFile | Action::NewFolder => {
+                let folder = matches!(action, Action::NewFolder);
+                self.file_dialog = Some(Dialog::New { dir: path, name: String::new(), folder });
+            }
         }
     }
 
@@ -173,6 +218,15 @@ impl App {
         let modal = egui::Modal::new(egui::Id::NULL.with("file-dialog")).show(ctx, |ui| {
             ui.set_width(400.0);
             match dialog {
+                Dialog::New { dir, name, folder } => {
+                    let title = if *folder { "Nowy folder" } else { "Nowy plik" };
+                    ui.label(RichText::new(title).size(17.0).strong());
+                    ui.colored_label(theme::MUTED, format!("w folderze {}", name_of(dir)));
+                    let hint = if *folder { "nazwa folderu" } else { "np. main.py albo src/gra.js" };
+                    let field = egui::TextEdit::singleline(name).hint_text(hint).desired_width(f32::INFINITY);
+                    ui.add(field).request_focus();
+                    ok = ui.input(|i| i.key_pressed(Key::Enter));
+                }
                 Dialog::Rename { name, .. } => {
                     ui.label(RichText::new("Zmień nazwę").size(17.0).strong());
                     ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY)).request_focus();
@@ -185,7 +239,11 @@ impl App {
                 }
             }
             ui.horizontal(|ui| {
-                let label = if matches!(dialog, Dialog::Delete { .. }) { "Usuń" } else { "Zapisz" };
+                let label = match dialog {
+                    Dialog::Delete { .. } => "Usuń",
+                    Dialog::New { .. } => "Utwórz",
+                    Dialog::Rename { .. } => "Zapisz",
+                };
                 ok |= theme::primary(ui, label).clicked();
                 cancel = crate::fx::button(ui, "Anuluj").clicked();
             });
@@ -198,6 +256,22 @@ impl App {
             return;
         }
         match self.file_dialog.take() {
+            Some(Dialog::New { dir, name, folder }) => match create(&dir, &name, folder) {
+                Ok(path) => {
+                    self.quiet(&path);
+                    self.expanded.insert(dir);
+                    self.dir_cache.clear();
+                    if folder {
+                        self.expanded.insert(path);
+                    } else {
+                        self.open_file(&path);
+                        if let Some(doc) = self.docs.get_mut(self.active) {
+                            doc.focus = true;
+                        }
+                    }
+                }
+                Err(e) => self.status = e,
+            },
             Some(Dialog::Rename { path, name }) => {
                 let name = name.trim();
                 let bad = name.is_empty() || name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']);
@@ -211,7 +285,10 @@ impl App {
                 self.quiet(&path);
                 self.quiet(&to);
                 match std::fs::rename(&path, &to) {
-                    Ok(()) => self.close_under(&path),
+                    Ok(()) => {
+                        self.moved(&path, &to);
+                        self.dir_cache.clear();
+                    }
                     Err(e) => self.status = format!("Nie udało się zmienić nazwy: {e}"),
                 }
             }
@@ -233,6 +310,21 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_makes_nested_files_and_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("larp-new-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = create(&dir, "src/gra.js", false).unwrap();
+        assert!(file.is_file());
+        std::fs::write(&file, "x").unwrap();
+        assert!(create(&dir, "src/gra.js", false).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+        assert!(create(&dir, "../poza", false).is_err());
+        assert!(create(&dir, "", true).is_err());
+        assert!(create(&dir, "a/b", true).unwrap().is_dir());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn paste_copies_moves_and_never_overwrites() {

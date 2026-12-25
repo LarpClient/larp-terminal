@@ -153,39 +153,18 @@ fn members(session: &Session) -> Vec<Member> {
 }
 
 impl App {
-    /// Lewy pasek: nowa rozmowa, otwarte i wcześniejsze rozmowy, ustawienia.
+    /// Panel „Czaty”: nowa rozmowa i lista wcześniejszych.
     pub fn nav_panel(&mut self, ui: &mut egui::Ui) {
         if new_chat_button(ui, self.home && !self.overview).clicked() {
-            self.home = true;
-            self.overview = false;
-            self.show_plugins = false;
-            self.focus_composer = true;
+            self.new_chat();
         }
-        ui.add_space(4.0);
-        let muted = theme::MUTED;
-        if item(ui, Some((Icon::Grid, muted)), "Wszystkie naraz", "", self.overview).clicked() {
-            self.overview = !self.overview;
-            self.show_plugins = false;
-        }
-        if item(ui, Some((Icon::Chart, muted)), "Konta i limity", "", self.show_usage).clicked() {
-            self.show_usage = !self.show_usage;
-        }
-        if item(ui, Some((Icon::Hex, muted)), "Pluginy", "", self.show_plugins).clicked() {
-            self.show_plugins = !self.show_plugins;
-            self.overview = false;
-        }
-        if item(ui, Some((Icon::Folder, muted)), "Pliki projektu", "", self.show_side).clicked() {
-            self.show_side = !self.show_side;
-        }
-
-        let height = (ui.available_height() - 38.0).max(60.0);
+        let height = ui.available_height().max(60.0);
         self.chat_list(ui, height);
-        if item(ui, Some((Icon::Gear, theme::MUTED)), "Ustawienia", "", self.show_settings).clicked() {
-            self.show_settings = !self.show_settings;
-        }
     }
 
     pub(crate) fn resume(&mut self, ctx: &egui::Context, chat: &PastChat) {
+        self.show_chat = true;
+        self.show_plugins = false;
         // już otwarta: przełączamy na nią zamiast otwierać kopię
         if let Some(i) = self.terminals.iter().position(|t| t.holds(&chat.id)) {
             self.active_term = i;
@@ -424,22 +403,6 @@ impl App {
             self.set_team(team);
         }
     }
-
-    /// Prawy panel: drzewo plików, a obok otwarty plik ze zmianami.
-    pub fn side_panel(&mut self, ui: &mut egui::Ui) {
-        if self.docs.is_empty() {
-            self.sidebar(ui);
-            return;
-        }
-        egui::Panel::left("tree")
-            .frame(egui::Frame::new().inner_margin(egui::Margin { right: 8, ..Default::default() }))
-            .resizable(true)
-            .default_size(200.0)
-            .size_range(140.0..=360.0)
-            .show(ui, |ui| self.sidebar(ui));
-        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(4.0)).show(ui, |ui| self.editor(ui));
-    }
-
 }
 
 /// Duży, przygaszony znak programu na ekranie startowym.

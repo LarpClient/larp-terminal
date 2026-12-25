@@ -192,7 +192,8 @@ fn composer(ui: &mut egui::Ui, talk: &mut Talk, agents: &[Agent], focus: bool, s
                 .inner_margin(egui::Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     ui.set_width(width - 30.0);
-                    let id = ui.make_persistent_id("reply");
+                    // stałe, żeby czat nie tracił kursora, gdy przeskakuje z boku na środek
+                    let id = egui::Id::NULL.with("reply-box");
                     crate::attach::paste(ui, id, &mut talk.attachments);
                     crate::attach::pending(ui, &mut talk.attachments);
                     // Enter wysyła, Shift+Enter to nowa linia
@@ -589,9 +590,7 @@ fn code(ui: &mut egui::Ui, text: &str, language: &str) {
                     let text = RichText::new(text).monospace().size(12.5);
                     ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend));
                 } else {
-                    let style = ui.style().clone();
-                    let look = egui_extras::syntax_highlighting::CodeTheme::from_style(&style);
-                    let job = egui_extras::syntax_highlighting::highlight(ui.ctx(), &style, &look, text, language);
+                    let job = crate::highlight::highlight(text, language, 12.5);
                     ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Extend));
                 }
             });
@@ -654,7 +653,7 @@ fn line(ui: &mut egui::Ui, text: &str, size: f32, strong: bool) {
 }
 
 /// Uproszczony markdown: nagłówki, listy, pogrubienia, kod i tabele.
-fn markdown(ui: &mut egui::Ui, text: &str) {
+pub(crate) fn markdown(ui: &mut egui::Ui, text: &str) {
     ui.spacing_mut().item_spacing.y = 4.0;
     let mut lines = text.lines().peekable();
     let mut block = 0;
