@@ -251,8 +251,7 @@ impl App {
                 && doc.path == path
                 && doc.picture.is_none()
             {
-                doc.base = base.replace("\r\n", "\n");
-                doc.refresh_diff();
+                doc.set_base(&base);
                 doc.show_diff = true;
                 doc.preview = false;
                 doc.diff_jump = doc.hunks().first().copied();

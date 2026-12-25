@@ -10,7 +10,6 @@ const STRING: Color32 = Color32::from_rgb(150, 205, 125);
 const NUMBER: Color32 = Color32::from_rgb(240, 165, 110);
 const TYPE: Color32 = Color32::from_rgb(232, 196, 120);
 const CALL: Color32 = Color32::from_rgb(110, 175, 250);
-const PUNCT: Color32 = Color32::from_rgb(150, 156, 175);
 
 /// Większych plików nie kolorujemy.
 const LIMIT: usize = 1_500_000;
@@ -25,6 +24,8 @@ struct Rules {
     lifetimes: bool,
     /// Trzy cudzysłowy otwierają napis na wiele linii.
     triple: bool,
+    /// HTML i XML: nazwy znaczników w kolorze słów kluczowych.
+    tags: bool,
 }
 
 fn rules(language: &str) -> Option<Rules> {
@@ -76,7 +77,7 @@ fn rules(language: &str) -> Option<Rules> {
         },
         "json" | "jsonc" => Rules { line: C_LINE, block: C_BLOCK, quotes: b"\"", keywords: "true false null", ..Default::default() },
         "bat" | "cmd" => Rules { line: &["REM ", "rem ", "::"], quotes: b"\"", keywords: "echo set if else for in do goto call exit not exist", ..Default::default() },
-        "html" | "htm" | "xml" | "svg" => Rules { block: &[("<!--", "-->")], quotes: b"\"'", ..Default::default() },
+        "html" | "htm" | "xml" | "svg" => Rules { block: &[("<!--", "-->")], quotes: b"\"'", tags: true, ..Default::default() },
         _ => return None,
     })
 }
@@ -84,17 +85,22 @@ fn rules(language: &str) -> Option<Rules> {
 struct Painter {
     job: LayoutJob,
     font: FontId,
+    /// Gdzie w całym tekście zaczyna się właśnie kolorowany kawałek.
+    base: usize,
 }
 
 impl Painter {
     /// Dokłada kawałek do `end`; sąsiednie tego samego koloru się sklejają.
     fn push(&mut self, end: usize, color: Color32) {
+        let end = self.base + end;
         let start = self.job.sections.last().map_or(0, |s| s.byte_range.end.0);
         if end <= start {
             return;
         }
+        // odstępy nie mają koloru, więc doklejamy je do poprzedniego kawałka: mniej kawałków, szybszy układ
+        let blank = self.job.text.as_bytes()[start..end].iter().all(u8::is_ascii_whitespace);
         if let Some(last) = self.job.sections.last_mut()
-            && last.format.color == color
+            && (blank || last.format.color == color)
         {
             last.byte_range.end = ByteIndex(end);
             return;
@@ -151,15 +157,46 @@ fn markdown(code: &str, p: &mut Painter) {
 
 pub fn highlight(code: &str, language: &str, size: f32) -> LayoutJob {
     let font = FontId::monospace(size);
-    let mut p = Painter { job: LayoutJob { text: code.to_owned(), ..Default::default() }, font };
+    let mut p = Painter { job: LayoutJob { text: code.to_owned(), ..Default::default() }, font, base: 0 };
     let rules = if code.len() > LIMIT { None } else { rules(language) };
     if code.len() <= LIMIT && matches!(language.to_ascii_lowercase().as_str(), "md" | "markdown") {
         markdown(code, &mut p);
     } else if let Some(rules) = rules {
-        lex(code, &rules, &mut p);
+        if rules.tags {
+            page(code, &rules, &mut p);
+        } else {
+            lex(code, &rules, &mut p);
+        }
     }
+    p.base = 0;
     p.push(code.len(), PLAIN);
     p.job
+}
+
+/// Strona HTML: wnętrze <script> i <style> kolorujemy jak JavaScript i CSS.
+fn page(code: &str, html: &Rules, p: &mut Painter) {
+    // zmiana wielkości liter ASCII nie przesuwa bajtów, więc pozycje pasują do oryginału
+    let lower = code.to_ascii_lowercase();
+    let mut at = 0;
+    while at < code.len() {
+        let next = [("<script", "</script", "js"), ("<style", "</style", "css")]
+            .into_iter()
+            .filter_map(|(open, close, language)| Some((at + lower[at..].find(open)?, close, language)))
+            .min_by_key(|found| found.0);
+        let Some((open, close, language)) = next else { break };
+        let inside = lower[open..].find('>').map_or(code.len(), |n| open + n + 1);
+        let end = lower[inside..].find(close).map_or(code.len(), |n| inside + n);
+        p.base = at;
+        lex(&code[at..inside], html, p);
+        if let Some(rules) = rules(language) {
+            p.base = inside;
+            lex(&code[inside..end], &rules, p);
+            p.push(end - inside, PLAIN);
+        }
+        at = end;
+    }
+    p.base = at;
+    lex(&code[at..], html, p);
 }
 
 fn lex(code: &str, rules: &Rules, p: &mut Painter) {
@@ -185,7 +222,15 @@ fn lex(code: &str, rules: &Rules, p: &mut Painter) {
             p.push(i, PLAIN);
             p.push(end, STRING);
             i = end;
-        } else if rules.quotes.contains(&c) {
+        } else if rules.tags && c == b'<' && rest.get(1).is_some_and(|&n| n.is_ascii_alphabetic() || n == b'/') {
+            let mut end = i + 2;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-') {
+                end += 1;
+            }
+            p.push(i, PLAIN);
+            p.push(end, KEYWORD);
+            i = end;
+        } else if rules.quotes.contains(&c) && (!rules.tags || bytes[..i].trim_ascii_end().ends_with(b"=")) {
             // czas życia: apostrof, który nie domyka się po jednym znaku
             let lifetime = rules.lifetimes
                 && c == b'\''
@@ -228,10 +273,6 @@ fn lex(code: &str, rules: &Rules, p: &mut Painter) {
             p.push(end, color);
             i = end;
         } else {
-            if c.is_ascii_punctuation() {
-                p.push(i, PLAIN);
-                p.push(i + 1, PUNCT);
-            }
             i += 1;
         }
     }
@@ -272,6 +313,17 @@ mod tests {
     }
 
     #[test]
+    fn colors_scripts_inside_pages() {
+        let job = highlight("<p>it's ą</p><SCRIPT>const a = 1; // x\n</script><style>b{}</style><a href=\"q\">", "html", 13.0);
+        covers(&job);
+        assert_eq!(color_of(&job, "<p"), KEYWORD);
+        assert_eq!(color_of(&job, "s ą"), PLAIN);
+        assert_eq!(color_of(&job, "const"), KEYWORD);
+        assert_eq!(color_of(&job, "// x"), COMMENT);
+        assert_eq!(color_of(&job, "\"q\""), STRING);
+    }
+
+    #[test]
     fn survives_broken_and_unknown_input() {
         for (code, language) in [
             ("\"nie domknięty\\", "js"),
@@ -279,6 +331,8 @@ mod tests {
             ("x = '''ą", "py"),
             ("--[[ ą ]] local y = [[z]]", "lua"),
             ("'", "rs"),
+            ("<script>'niedomknięte", "html"),
+            ("<style", "html"),
             ("# Tytuł\n```\nkod\n```", "md"),
             ("cokolwiek ąę", "xyz"),
             ("", "rs"),

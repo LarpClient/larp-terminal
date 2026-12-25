@@ -178,7 +178,8 @@ impl App {
         if doc.deleted || doc.picture.is_some() {
             return false;
         }
-        let out = if doc.crlf { doc.text.replace('\n', "\r\n") } else { doc.text.clone() };
+        let full = doc.folds.unfold(&doc.text);
+        let out = if doc.crlf { full.replace('\n', "\r\n") } else { full };
         match std::fs::write(&doc.path, out) {
             Ok(()) => {
                 doc.saved = doc.text.clone();
@@ -528,6 +529,9 @@ impl App {
             }
             let found = self.find.as_ref().map(|f| (f.matches.as_slice(), f.current));
             code_view(ui, doc, look, found);
+            if std::mem::take(&mut doc.rejected) {
+                self.status = "Tej zwiniętej linii nie da się zmieniać w środku (można ją usunąć w całości).".into();
+            }
         }
     }
 
@@ -664,8 +668,8 @@ impl App {
                         && doc.counts() == (0, 0)
                         && self.project.git.state.lock().unwrap().files.contains_key(&doc.path)
                     {
-                        doc.base = crate::git::head_text(&root, &doc.path).replace("\r\n", "\n");
-                        doc.refresh_diff();
+                        let head = crate::git::head_text(&root, &doc.path);
+                        doc.set_base(&head);
                         doc.diff_jump = doc.hunks().first().copied();
                     }
                     doc.show_diff = view == View::Diff;
@@ -773,7 +777,7 @@ impl App {
                     && let Some(raw) = read_text(&path)
                 {
                     let version = doc.version;
-                    *doc = Document::new(path.clone(), &raw, &doc.base, false);
+                    *doc = Document::new(path.clone(), &raw, &doc.folds.unfold(&doc.base), false);
                     doc.version = version + 1;
                 }
             }

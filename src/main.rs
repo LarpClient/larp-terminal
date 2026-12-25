@@ -11,6 +11,7 @@ mod chat;
 mod chats;
 mod edit;
 mod editor;
+mod fold;
 mod fx;
 mod files;
 mod git;
@@ -363,7 +364,7 @@ impl App {
             let open = self.docs.iter().position(|d| d.path == path);
             // nasz własny zapis z edytora nie trafia do historii
             if let Some(i) = open
-                && !deleted && text == self.docs[i].saved {
+                && !deleted && text == self.docs[i].folds.unfold(&self.docs[i].saved) {
                     self.last_seen.insert(path, text);
                     continue;
                 }

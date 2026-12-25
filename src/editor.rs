@@ -1,6 +1,7 @@
 //! Otwarte pliki: edytor z numerami linii i szukaniem, widok zmian i podglądy.
 
 use crate::edit::{self, Edit, Symbol};
+use crate::fold::Folds;
 use crate::project::{diff, Diff, Kind};
 use crate::theme;
 use eframe::egui::text::{CCursor, CCursorRange, CharIndex};
@@ -53,13 +54,23 @@ pub struct Document {
     pub version: u64,
     /// Ostatnio pokolorowany tekst, żeby nie robić tego co klatkę.
     colored: Option<egui::text::LayoutJob>,
+    /// Długie linie schowane przed edytorem; `text`, `saved` i `base` mają w ich miejscu znaczniki.
+    pub folds: Folds,
+    /// Ostatnia treść z całymi znacznikami.
+    good: String,
+    /// Właśnie cofnęliśmy zmianę w środku zwiniętej linii.
+    pub rejected: bool,
 }
 
 impl Document {
     pub fn new(path: PathBuf, raw: &str, base: &str, deleted: bool) -> Self {
-        let text = raw.replace("\r\n", "\n");
-        let base = base.replace("\r\n", "\n");
+        let mut folds = Folds::default();
+        let text = folds.fold(&raw.replace("\r\n", "\n"));
+        let base = folds.fold(&base.replace("\r\n", "\n"));
         let mut doc = Self {
+            good: if folds.is_empty() { String::new() } else { text.clone() },
+            folds,
+            rejected: false,
             saved: text.clone(),
             crlf: raw.contains("\r\n"),
             diff: diff(&base, &text),
@@ -118,8 +129,22 @@ impl Document {
         self.version += 1;
     }
 
+    /// Nowa wersja do porównania, z tym samym zwijaniem co treść.
+    pub fn set_base(&mut self, base: &str) {
+        self.base = self.folds.fold(&base.replace("\r\n", "\n"));
+        self.refresh_diff();
+    }
+
     /// Treść zmieniona w edytorze.
     pub fn changed(&mut self) {
+        if !self.folds.is_empty() {
+            if !self.folds.intact(&self.text) {
+                self.text.clone_from(&self.good);
+                self.rejected = true;
+                return;
+            }
+            self.good.clone_from(&self.text);
+        }
         self.edited = Some(Instant::now());
         self.refresh_diff();
     }
