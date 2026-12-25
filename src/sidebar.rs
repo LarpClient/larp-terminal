@@ -19,6 +19,7 @@ pub enum Side {
     Changes,
     Outline,
     Chats,
+    Tasks,
 }
 
 impl Side {
@@ -29,6 +30,7 @@ impl Side {
             Side::Changes => "ZMIANY",
             Side::Outline => "SPIS PLIKU",
             Side::Chats => "CZATY",
+            Side::Tasks => "ZADANIA",
         }
     }
 }
@@ -100,6 +102,7 @@ impl App {
             Side::Changes => self.changes_view(ui),
             Side::Outline => self.outline_view(ui),
             Side::Chats => self.nav_panel(ui),
+            Side::Tasks => self.tasks_view(ui),
         }
     }
 
@@ -167,6 +170,8 @@ impl App {
         let mut open_session = None;
         egui::ScrollArea::vertical().id_salt("changes").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
+            self.points_view(ui);
+            ui.add_space(10.0);
             if repo {
                 ui.label(RichText::new(format!("Gałąź: {branch}")).size(12.5).color(theme::MUTED));
                 if !files.is_empty() {

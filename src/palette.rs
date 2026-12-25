@@ -41,10 +41,22 @@ pub enum Command {
     Usage,
     Plugins,
     Overview,
+    Fix,
+    Suggest,
+    Split,
+    Minimap,
+    CheckProject,
+    Tasks,
 }
 
 /// (polecenie, nazwa, skrót)
-pub const COMMANDS: [(Command, &str, &str); 32] = [
+pub const COMMANDS: [(Command, &str, &str); 38] = [
+    (Command::Fix, "Popraw to (AI)", "Ctrl+I"),
+    (Command::Suggest, "Podpowiedz dalszy kod (AI)", "Ctrl+Spacja"),
+    (Command::Split, "Dwa pliki obok siebie", "Ctrl+\\"),
+    (Command::Minimap, "Schowaj lub pokaż minimapę", ""),
+    (Command::CheckProject, "Sprawdź błędy w projekcie", ""),
+    (Command::Tasks, "Lista zadań", ""),
     (Command::NewChat, "Nowa rozmowa", ""),
     (Command::AskAi, "Zapytaj AI o zaznaczony kod", "Ctrl+L"),
     (Command::NewFile, "Nowy plik", "Ctrl+N"),

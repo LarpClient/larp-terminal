@@ -96,6 +96,7 @@ impl App {
             (Side::Search, Icon::Search, "Szukaj", "Szukaj w plikach (Ctrl+Shift+F)"),
             (Side::Changes, Icon::Branch, "Zmiany", "Zmiany i Git"),
             (Side::Outline, Icon::List, "Spis", "Funkcje i nagłówki w pliku"),
+            (Side::Tasks, Icon::Tasks, "Zadania", "Co zostało do zrobienia i który AI to robi"),
             (Side::Chats, Icon::Chat, "Czaty", "Rozmowy z AI"),
         ] {
             let badge = if side == Side::Changes { changes } else { 0 };
@@ -278,6 +279,26 @@ impl App {
     }
 
     /// Kod zaznaczony w edytorze (albo nazwa pliku) ląduje w polu czatu.
+    /// Dopisuje tekst do pola aktywnej rozmowy i pokazuje czat.
+    pub fn put_in_chat(&mut self, text: &str) {
+        self.show_chat = true;
+        self.overview = false;
+        self.show_plugins = false;
+        match self.terminals.get_mut(self.active_term) {
+            Some(session) if !self.home => {
+                session.type_text(text);
+                if let Body::Term(_) = session.body {
+                    session.focus();
+                }
+            }
+            _ => {
+                self.composer.push_str(text);
+                self.focus_composer = true;
+            }
+        }
+        self.status = "Dopisane do wiadomości, dopisz pytanie i wyślij.".into();
+    }
+
     pub fn ask_ai(&mut self) {
         let Some(doc) = self.docs.get(self.active) else { return };
         let rel = doc.path.strip_prefix(&self.project.root).unwrap_or(&doc.path).to_string_lossy().replace('\\', "/");
@@ -288,22 +309,7 @@ impl App {
             }
             None => format!("Plik `{rel}`: "),
         };
-        self.show_chat = true;
-        self.overview = false;
-        self.show_plugins = false;
-        match self.terminals.get_mut(self.active_term) {
-            Some(session) if !self.home => {
-                session.type_text(&text);
-                if let Body::Term(_) = session.body {
-                    session.focus();
-                }
-            }
-            _ => {
-                self.composer.push_str(&text);
-                self.focus_composer = true;
-            }
-        }
-        self.status = "Dopisane do wiadomości, dopisz pytanie i wyślij.".into();
+        self.put_in_chat(&text);
     }
 
     fn start_find(&mut self, replacing: bool) {
@@ -349,8 +355,17 @@ impl App {
                 self.new_project = Some((String::new(), parent, true));
             }
             Command::Save => {
-                self.save_doc(self.active);
+                self.save_doc(self.focused_doc(ctx));
             }
+            Command::Fix => self.open_fix(),
+            Command::Suggest => self.suggest(ctx),
+            Command::Split => self.toggle_split(),
+            Command::Minimap => {
+                self.settings.minimap = !self.settings.minimap;
+                self.settings.save();
+            }
+            Command::CheckProject => self.check_project(ctx),
+            Command::Tasks => self.open_side(Side::Tasks),
             Command::SaveAll => self.save_all(),
             Command::CloseTab => self.close_tab(self.active),
             Command::CloseAll => self.close_clean(None),
@@ -430,6 +445,9 @@ impl App {
             (Modifiers::COMMAND, Key::J, Some(Command::ToggleChat)),
             (Modifiers::COMMAND, Key::L, Some(Command::AskAi)),
             (Modifiers::ALT, Key::Z, Some(Command::ToggleWrap)),
+            (Modifiers::COMMAND, Key::I, Some(Command::Fix)),
+            (Modifiers::COMMAND, Key::Space, Some(Command::Suggest)),
+            (Modifiers::COMMAND, Key::Backslash, Some(Command::Split)),
         ];
         let escape = self.find.is_some()
             && self.docs.get(self.active).is_some_and(|d| ctx.memory(|m| m.has_focus(editor::code_id(&d.path))));
@@ -509,13 +527,16 @@ impl App {
         self.crumbs(ui);
         self.change_bar(ui);
         ui.add_space(2.0);
-        let look = Look { size: self.settings.font_size, wrap: self.settings.word_wrap };
+        let look = Look { size: self.settings.font_size, wrap: self.settings.word_wrap, minimap: self.settings.minimap };
+        self.problems_bar(ui);
+        self.split_pane(ui, look);
+        self.page_pane(ui);
         let Some(doc) = self.docs.get_mut(self.active) else { return };
         if doc.picture.is_some() {
             picture_view(ui, doc);
         } else if doc.show_diff || doc.deleted {
             diff_view(ui, doc, look);
-        } else if doc.preview {
+        } else if doc.preview && doc.is_markdown() {
             preview_view(ui, doc);
         } else {
             let mut close = false;
@@ -535,11 +556,42 @@ impl App {
         }
     }
 
+    /// Strona HTML na żywo po prawej stronie kodu.
+    fn page_pane(&mut self, ui: &mut egui::Ui) {
+        let Some(doc) = self.docs.get(self.active) else { return };
+        if !doc.preview || doc.show_diff || doc.deleted || !matches!(doc.extension().as_str(), "html" | "htm" | "svg") {
+            return;
+        }
+        let path = doc.path.clone();
+        let dirty = doc.dirty();
+        let half = ui.available_width() / 2.0;
+        egui::Panel::right("page")
+            .frame(egui::Frame::new().inner_margin(egui::Margin { left: 8, ..Default::default() }))
+            .resizable(true)
+            .default_size(half)
+            .size_range(240.0..=(half * 1.6).max(250.0))
+            .show(ui, |ui| {
+                let note = if dirty { "Podgląd pokazuje zapisaną wersję (Ctrl+S)." } else { "Podgląd na żywo" };
+                ui.label(RichText::new(note).size(12.0).color(theme::MUTED));
+                if let Some(error) = &self.preview.error {
+                    ui.colored_label(theme::REMOVED, error);
+                    return;
+                }
+                // margines, żeby uchwyt do zmiany szerokości nie chował się pod stroną
+                // zajmujemy cały panel, inaczej zwęża się o ten margines w każdej klatce
+                let (whole, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+                let area = whole.shrink2(Vec2::new(4.0, 2.0));
+                ui.painter().rect_filled(area, 6.0, Color32::WHITE);
+                self.extras.preview_at = Some((path.clone(), area));
+            });
+    }
+
     fn tab_strip(&mut self, ui: &mut egui::Ui) {
         let mut close = None;
         let mut close_others = None;
         let mut close_saved = false;
         let mut reveal = None;
+        let mut beside = None;
         let current = self.docs[self.active].path.clone();
         let moved = self.tab_seen.as_ref() != Some(&current);
         self.tab_seen = Some(current);
@@ -598,6 +650,10 @@ impl App {
                         let path = doc.path.clone();
                         response.context_menu(|ui| {
                             ui.set_min_width(210.0);
+                            if i != self.active && ui.button("Otwórz obok").clicked() {
+                                beside = Some(path.clone());
+                                ui.close();
+                            }
                             if ui.button("Zamknij").clicked() {
                                 close = Some(i);
                                 ui.close();
@@ -623,6 +679,9 @@ impl App {
                     }
                 });
             });
+        if beside.is_some() {
+            self.extras.split = beside;
+        }
         if let Some(path) = reveal {
             self.file_action(ui.ctx(), Action::Reveal, path);
         }
@@ -640,7 +699,7 @@ impl App {
         let root = self.project.root.clone();
         let mut folder = None;
         let mut symbols = false;
-        let (mut save, mut ask) = (false, false);
+        let (mut save, mut ask, mut fix) = (false, false, false);
         ui.horizontal(|ui| {
             ui.set_min_height(30.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -648,6 +707,11 @@ impl App {
                 ask = fx::button(ui, "Zapytaj AI")
                     .on_hover_text("Zaznaczony kod trafia do czatu (Ctrl+L)")
                     .clicked();
+                if doc.picture.is_none() && !doc.deleted {
+                    fix = fx::button(ui, "Popraw to")
+                        .on_hover_text("AI proponuje zmiany, Ty przyjmujesz albo odrzucasz (Ctrl+I)")
+                        .clicked();
+                }
                 if doc.dirty() {
                     save = theme::primary(ui, "Zapisz").on_hover_text("Ctrl+S").clicked();
                 }
@@ -658,7 +722,7 @@ impl App {
                         _ => View::Source,
                     };
                     let mut options = vec![(View::Source, "Kod".into()), (View::Diff, "Zmiany".into())];
-                    if doc.is_markdown() {
+                    if doc.is_markdown() || matches!(doc.extension().as_str(), "html" | "htm" | "svg") {
                         options.push((View::Preview, "Podgląd".into()));
                     }
                     fx::segmented(ui, &mut view, &options);
@@ -718,6 +782,9 @@ impl App {
         }
         if ask {
             self.ask_ai();
+        }
+        if fix {
+            self.open_fix();
         }
         if symbols {
             self.open_palette("@");

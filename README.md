@@ -32,6 +32,12 @@
 - **Układ jak w IDE:** pasek ikon, drzewo plików po lewej, kod w kartach na środku i zwykły czat po prawej (bez terminala).
 - **Edytor:** szybkie kolorowanie składni, znajdź i zamień, auto-wcięcia, komentowanie, przenoszenie linii, spis funkcji, podgląd Markdowna i zdjęć, automatyczny zapis.
 - **Szukanie i polecenia:** `Ctrl+P` pliki i polecenia, `Ctrl+Shift+F` tekst we wszystkich plikach.
+- **Popraw to:** AI proponuje zmiany w zaznaczonym kodzie, a Ty przyjmujesz albo odrzucasz każdy kawałek (`Ctrl+I`). Podpowiedź dalszego kodu na `Ctrl+Spacja`, Tab przyjmuje.
+- **Lista zadań:** wpisujesz, co zostało do zrobienia, i przydzielasz każde zadanie wybranemu AI; AI może też podsunąć pomysły.
+- **Punkty cofania:** przed każdym poleceniem do AI program zapamiętuje pliki i jednym przyciskiem do nich wraca.
+- **Błędy w kodzie:** JSON, Python i JavaScript sprawdzane po zapisaniu, Rust na żądanie (`cargo check`), z przyciskiem „Napraw z AI”.
+- **Podgląd stron:** plik HTML na żywo obok kodu (silnik Edge z Windowsa).
+- **Dwa pliki obok siebie**, minimapa i powrót otwartych kart po ponownym uruchomieniu.
 - **Git:** gałąź, oznaczenia zmienionych plików w drzewie i zapisanie wersji (commit) jednym przyciskiem.
 - **Zapytaj AI:** zaznaczony kod trafia do czatu (`Ctrl+L`).
 - **Wygląd:** tła (także przezroczyste Lucid i Liquid Glass, gwiazdy, zorza albo własne zdjęcie), animacje przycisków, kolor motywu.

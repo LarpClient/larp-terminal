@@ -2,15 +2,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod accounts;
+mod ai;
 mod agents;
 mod attach;
 mod auth;
 mod background;
 mod build;
+mod disk;
 mod chat;
+mod check;
+mod checkpoint;
 mod chats;
 mod edit;
 mod editor;
+mod extras;
 mod fold;
 mod fx;
 mod files;
@@ -22,7 +27,9 @@ mod palette;
 mod past;
 mod picker;
 mod plugins;
+mod preview;
 mod project;
+mod review;
 mod search;
 mod session;
 mod settings;
@@ -123,6 +130,10 @@ pub struct App {
     /// Ostatnio widziana treść, żeby historia liczyła tylko nowy krok.
     last_seen: HashMap<PathBuf, String>,
     search: SearchPanel,
+    /// Zadania, punkty cofania, „popraw to”, drugi edytor i reszta dodatków.
+    extras: extras::Extras,
+    checker: check::Checker,
+    preview: preview::Preview,
     /// Okienko szybkiego otwierania i poleceń.
     palette: Option<palette::Palette>,
     find: Option<Find>,
@@ -250,6 +261,9 @@ impl App {
             history: Vec::new(),
             last_seen: HashMap::new(),
             search: Default::default(),
+            extras: extras::Extras::load(),
+            checker: Default::default(),
+            preview: Default::default(),
             palette: None,
             find: None,
             commit_text: String::new(),
@@ -284,6 +298,7 @@ impl App {
             update::start(&cc.egui_ctx);
         }
         app.remember(&root);
+        app.restore_tabs();
         app
     }
 
@@ -885,6 +900,9 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_disk_changes();
         self.autosave(ctx);
+        self.check_docs(ctx);
+        self.poll_suggestion();
+        self.remember_tabs(false);
         self.check_finished(ctx);
         self.update_quit(ctx);
         self.window_life(ctx);
@@ -893,6 +911,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.remember_tabs(true);
         tray::remove();
     }
 
@@ -907,6 +926,7 @@ impl eframe::App for App {
             self.blur = blur;
         }
         self.shortcuts(&ctx);
+        self.extras.preview_at = None;
         let screen = ctx.content_rect();
         let width = screen.width();
         let top = egui::Frame::new().fill(theme::top_fill()).inner_margin(egui::Margin::symmetric(12, 8));
@@ -1003,6 +1023,11 @@ impl eframe::App for App {
         self.poll_git(&ctx);
         self.palette_window(&ctx);
         self.close_window(&ctx);
+        self.fix_windows(&ctx);
+        // podgląd strony to osobne okienko na wierzchu: chowamy je, gdy coś ma być nad nim
+        let covered = ctx.memory(|m| m.top_modal_layer().is_some()) || egui::Popup::is_any_open(&ctx) || self.hidden;
+        let page = self.extras.preview_at.as_ref().filter(|_| !covered).map(|p| (p.0.as_path(), p.1));
+        self.preview.sync(&ctx, frame, page);
         self.settings_window(&ctx);
         self.usage_window(&ctx);
         self.new_project_window(&ctx);

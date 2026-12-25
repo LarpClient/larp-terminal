@@ -36,6 +36,7 @@ pub enum Icon {
     Collapse,
     Close,
     Wide,
+    Tasks,
 }
 
 pub fn draw(painter: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
@@ -190,6 +191,12 @@ pub fn draw(painter: &egui::Painter, icon: Icon, c: Pos2, color: Color32) {
             painter.add(Shape::line(vec![p(-3.0, -5.0), p(-8.0, 0.0), p(-3.0, 5.0)], line));
             painter.add(Shape::line(vec![p(3.0, -5.0), p(8.0, 0.0), p(3.0, 5.0)], line));
             segment(p(-8.0, 0.0), p(8.0, 0.0));
+        }
+        Icon::Tasks => {
+            for y in [-5.0, 3.0] {
+                painter.add(Shape::line(vec![p(-8.0, y), p(-5.5, y + 2.5), p(-2.0, y - 2.0)], line));
+                segment(p(1.0, y + 1.0), p(8.0, y + 1.0));
+            }
         }
         Icon::Logo => {
             segment(p(-7.0, -6.0), p(-1.0, 0.0));

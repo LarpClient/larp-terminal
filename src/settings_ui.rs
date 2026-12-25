@@ -115,6 +115,7 @@ impl App {
                         });
                         fx::toggle(ui, &mut self.settings.word_wrap, "Zawijaj długie linie (Alt+Z)");
                         fx::toggle(ui, &mut self.settings.autosave, "Zapisuj pliki same");
+                        fx::toggle(ui, &mut self.settings.minimap, "Minimapa");
                     });
                     section(ui, "O PROGRAMIE", crate::update::about);
                     section(ui, "CO POKAZYWAĆ", |ui| {

@@ -60,6 +60,17 @@ pub struct Document {
     good: String,
     /// Właśnie cofnęliśmy zmianę w środku zwiniętej linii.
     pub rejected: bool,
+    /// Błędy w tym pliku: (linia, czy błąd, komunikat).
+    pub problems: Vec<(usize, bool, String)>,
+    /// Podpowiedź AI do wstawienia Tabem.
+    pub ghost: Option<Ghost>,
+}
+
+/// Szary tekst od AI: ważny, póki kursor i treść są te same.
+pub struct Ghost {
+    pub at: usize,
+    pub version: u64,
+    pub text: String,
 }
 
 impl Document {
@@ -71,6 +82,8 @@ impl Document {
             good: if folds.is_empty() { String::new() } else { text.clone() },
             folds,
             rejected: false,
+            problems: Vec::new(),
+            ghost: None,
             saved: text.clone(),
             crlf: raw.contains("\r\n"),
             diff: diff(&base, &text),
@@ -319,6 +332,7 @@ pub fn find_bar(ui: &mut egui::Ui, doc: &mut Document, find: &mut Find) -> bool 
 pub struct Look {
     pub size: f32,
     pub wrap: bool,
+    pub minimap: bool,
 }
 
 pub fn diff_view(ui: &mut egui::Ui, doc: &mut Document, look: Look) {
@@ -427,6 +441,24 @@ fn keys(ui: &mut egui::Ui, id: egui::Id, doc: &mut Document) {
     let chars = range.as_sorted_char_range();
     let (from, to) = (chars.start.0, chars.end.0);
     let extension = doc.extension();
+    // podpowiedź: Tab przyjmuje, Esc odrzuca
+    if let Some(ghost) = doc.ghost.take_if(|g| g.version == doc.version && g.at == from && from == to) {
+        let (accept, dismiss) = ui.input_mut(|i| {
+            (i.consume_key(Modifiers::NONE, Key::Tab), i.consume_key(Modifiers::NONE, Key::Escape))
+        });
+        if accept {
+            let edit = Edit {
+                text: edit::replace(&doc.text, &[(from, from)], &ghost.text),
+                from: from + ghost.text.chars().count(),
+                to: from + ghost.text.chars().count(),
+            };
+            apply(ui.ctx(), id, state, doc, edit);
+            return;
+        }
+        if !dismiss {
+            doc.ghost = Some(ghost);
+        }
+    }
     let edit = ui.input_mut(|i| {
         // AltGr to Ctrl+Alt: polskie literki nie mogą odpalać skrótów
         let command = !i.modifiers.alt;
@@ -480,8 +512,15 @@ pub fn code_view(ui: &mut egui::Ui, doc: &mut Document, look: Look, find: Option
     let mut colored = doc.colored.take();
     let mut edited = false;
     let mut range = None;
+    // minimapa dostaje pasek po prawej, żeby nic na nic nie nachodziło
+    let whole = ui.available_rect_before_wrap();
+    let map = (look.minimap && whole.width() > 420.0)
+        .then(|| Rect::from_min_max(egui::pos2(whole.right() - 84.0, whole.top()), whole.max));
+    let code = map.map_or(whole, |m| Rect::from_min_max(whole.min, egui::pos2(m.left() - 8.0, whole.bottom())));
+    let mut inner = ui.new_child(egui::UiBuilder::new().id_salt(("code-space", &doc.path)).max_rect(code));
+    inner.set_clip_rect(code.intersect(ui.clip_rect()));
     let area = if look.wrap { egui::ScrollArea::vertical() } else { egui::ScrollArea::both() };
-    area.id_salt(("code", &doc.path)).auto_shrink([false, false]).show(ui, |ui| {
+    let scrolled = area.id_salt(("code", &doc.path)).auto_shrink([false, false]).show(&mut inner, |ui| {
         let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| {
             let fresh = colored.as_ref().is_some_and(|job| {
                 job.text == text.as_str() && job.sections.first().is_none_or(|s| s.format.font_id.size == look.size)
@@ -534,6 +573,24 @@ pub fn code_view(ui: &mut egui::Ui, doc: &mut Document, look: Look, find: Option
                         let bar = Rect::from_min_size(whole.min, Vec2::new(3.0, height));
                         painter.rect_filled(bar, 0.0, theme::ADDED);
                     }
+                    let problem = doc.problems.iter().find(|p| p.0 == line);
+                    if let Some((_, error, message)) = problem {
+                        let color = if *error { theme::REMOVED } else { theme::CHANGED };
+                        // falka pod tekstem i kropka przy numerze
+                        let x = out.galley_pos.x + row.pos.x;
+                        let start = x + row.row.x_offset(CharIndex(row.row.glyphs.iter().take_while(|g| g.chr.is_whitespace()).count()));
+                        let end = (x + row.row.size.x).min(clip.right()).max(start + 24.0);
+                        let mut wave = Vec::new();
+                        let mut at = start;
+                        while at <= end {
+                            wave.push(egui::pos2(at, top + height - 1.0 - if wave.len() % 2 == 0 { 0.0 } else { 2.5 }));
+                            at += 3.0;
+                        }
+                        painter.add(egui::Shape::line(wave, Stroke::new(1.0, color)));
+                        painter.circle_filled(egui::pos2(gutter_left + 8.0, top + height / 2.0), 3.5, color);
+                        let spot = Rect::from_min_size(egui::pos2(gutter_left, top), Vec2::new(gutter, height));
+                        ui.interact(spot, id.with(("problem", line)), Sense::hover()).on_hover_text(message.as_str());
+                    }
                     let here = focused && line == doc.cursor.0;
                     if here {
                         painter.rect_filled(whole, 0.0, Color32::from_white_alpha(9));
@@ -569,6 +626,21 @@ pub fn code_view(ui: &mut egui::Ui, doc: &mut Document, look: Look, find: Option
                         );
                     }
                 }
+                if let Some(ghost) = &doc.ghost
+                    && ghost.version == doc.version
+                    && ghost.at >= offset
+                    && ghost.at <= offset + chars
+                {
+                    let x = out.galley_pos.x + row.pos.x + row.row.x_offset(CharIndex(ghost.at - offset));
+                    let grey = Color32::from_rgb(130, 132, 148);
+                    let text: String = ghost.text.lines().take(14).collect::<Vec<_>>().join("\n");
+                    let shown = painter.layout_no_wrap(text, font.clone(), grey);
+                    let back = Rect::from_min_size(egui::pos2(x, top), shown.size()).expand2(Vec2::new(2.0, 0.0));
+                    painter.rect_filled(back, 4.0, theme::SURFACE);
+                    painter.galley(egui::pos2(x, top), shown, grey);
+                    let hint = egui::pos2(back.right() + 8.0, top + height / 2.0);
+                    painter.text(hint, Align2::LEFT_CENTER, "Tab ✓   Esc ✗", FontId::proportional(11.0), theme::accent());
+                }
                 offset += chars + usize::from(row.ends_with_newline);
                 fresh = row.ends_with_newline;
                 line += usize::from(row.ends_with_newline);
@@ -576,6 +648,11 @@ pub fn code_view(ui: &mut egui::Ui, doc: &mut Document, look: Look, find: Option
         });
     });
     doc.colored = colored;
+    if let Some(map) = map {
+        let view = (scrolled.state.clamped_offset().y, scrolled.inner_rect.height(), scrolled.content_size.y);
+        minimap(ui, doc, map, view);
+    }
+    ui.advance_cursor_after_rect(whole);
     if let Some(range) = range {
         let sorted = range.as_sorted_char_range();
         doc.selection = (sorted.start.0, sorted.end.0);
@@ -588,6 +665,54 @@ pub fn code_view(ui: &mut egui::Ui, doc: &mut Document, look: Look, find: Option
     if edited {
         doc.changed();
     }
+}
+
+/// Cały plik w pomniejszeniu; klik albo przeciągnięcie przewija. `view` to (przesunięcie, widoczne, całość).
+fn minimap(ui: &mut egui::Ui, doc: &mut Document, area: Rect, view: (f32, f32, f32)) {
+    let response = ui.interact(area, code_id(&doc.path).with("minimap"), Sense::click_and_drag());
+    let painter = ui.painter().with_clip_rect(area);
+    painter.rect_filled(area, 6.0, Color32::from_white_alpha(5));
+    let lines = doc.text.bytes().filter(|&b| b == b'\n').count() + 1;
+    let step = (area.height() / lines as f32).min(3.0);
+    let thick = (step * 0.7).clamp(1.0, 2.0);
+    let mut drawn = f32::MIN;
+    for (i, line) in doc.text.lines().enumerate() {
+        let y = area.top() + i as f32 * step;
+        let marked = doc.problems.iter().find(|p| p.0 == i);
+        let changed = doc.diff.added.contains(&i);
+        // w dużym pliku na jeden rząd pikseli przypada wiele linii
+        if y - drawn < thick && marked.is_none() && !changed {
+            continue;
+        }
+        drawn = y;
+        let indent = line.len() - line.trim_start().len();
+        let length = line.trim().len();
+        let left = area.left() + 4.0 + (indent as f32 * 0.7).min(30.0);
+        let width = (length as f32 * 0.7).min(area.right() - left - 2.0);
+        let color = match marked {
+            Some((_, true, _)) => theme::REMOVED,
+            Some(_) => theme::CHANGED,
+            None if changed => theme::ADDED,
+            None => Color32::from_white_alpha(50),
+        };
+        if length > 0 {
+            painter.rect_filled(Rect::from_min_size(egui::pos2(left, y), Vec2::new(width.max(1.0), thick)), 0.0, color);
+        }
+    }
+    let (offset, visible, content) = view;
+    let height = lines as f32 * step;
+    if content > visible {
+        let top = area.top() + offset / content * height;
+        let window = Rect::from_min_size(egui::pos2(area.left(), top), Vec2::new(area.width(), (visible / content * height).max(12.0)));
+        painter.rect_filled(window, 4.0, Color32::from_white_alpha(22));
+    }
+    if (response.clicked() || response.dragged())
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        doc.jump = Some((((pointer.y - area.top()) / step).max(0.0) as usize).min(lines - 1));
+        ui.ctx().request_repaint();
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand);
 }
 
 fn load_picture(ctx: &egui::Context, path: &Path) -> Picture {

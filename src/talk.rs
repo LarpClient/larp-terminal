@@ -908,6 +908,10 @@ impl Talk {
             return;
         }
         let Some(text) = self.queue.pop_front() else { return };
+        // zanim asystent cokolwiek ruszy, zapamiętujemy pliki, żeby dało się wrócić
+        if !cfg!(test) {
+            crate::checkpoint::take(&self.cwd, &text);
+        }
         self.prompt = (text.clone(), self.log.len());
         if self.title.is_empty() {
             self.title = text.lines().next().unwrap_or_default().chars().take(60).collect();

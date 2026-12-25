@@ -94,6 +94,8 @@ pub struct Settings {
     pub word_wrap: bool,
     /// Zapisywanie plików samo, chwilę po pisaniu.
     pub autosave: bool,
+    /// Pomniejszony podgląd pliku przy prawej krawędzi edytora.
+    pub minimap: bool,
     /// Folder projektu -> [polecenie budowania, polecenie uruchamiania].
     pub commands: std::collections::BTreeMap<String, [String; 2]>,
 }
@@ -130,6 +132,7 @@ impl Default for Settings {
             font_size: 13.5,
             word_wrap: false,
             autosave: false,
+            minimap: true,
         }
     }
 }

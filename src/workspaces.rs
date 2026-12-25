@@ -50,10 +50,14 @@ impl App {
         if root == self.project.root {
             return;
         }
+        self.remember_tabs(true);
+        self.extras.split = None;
+        let mut fresh = false;
         let mut next = match self.parked.iter().position(|p| p.project.root == root) {
             Some(i) => self.parked.remove(i),
             None => {
                 self.tabs.push(root.clone());
+                fresh = true;
                 Parked {
                     project: Project::open(ctx, root),
                     docs: Vec::new(),
@@ -80,6 +84,10 @@ impl App {
         self.find = None;
         self.closing = None;
         self.commit_text.clear();
+        self.checker.found.lock().unwrap().clear();
+        if fresh {
+            self.restore_tabs();
+        }
         self.home = self.terminals.is_empty();
         self.status = format!("Projekt: {}", name_of(&self.project.root));
     }
